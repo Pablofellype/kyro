@@ -20,6 +20,10 @@ export function validarTransacao(dados: Omit<Transacao, "id" | "criadaEm">, cont
   exigir(Number.isSafeInteger(dados.valor) && dados.valor > 0, T.validacao.valorPositivo);
   textoObrigatorio(dados.descricao, 120);
   exigir(typeof dados.data === "string" && dataValida(dados.data), T.validacao.dataInvalida);
+  for (const data of [dados.vencimento, dados.liquidadaEm, dados.faturaVencimento]) {
+    exigir(data === undefined || dataValida(data), T.validacao.dataInvalida);
+  }
+  exigir(!dados.prevista || !dados.liquidadaEm);
   exigir(["receita", "despesa", "transferencia"].includes(dados.tipo));
   exigir(contas.some((c) => c.id === dados.contaId), T.validacao.contaObrigatoria);
   exigir(dados.categoriaId === undefined || typeof dados.categoriaId === "string");
@@ -28,7 +32,8 @@ export function validarTransacao(dados: Omit<Transacao, "id" | "criadaEm">, cont
     exigir(contas.some((c) => c.id === dados.contaDestinoId), T.validacao.contaObrigatoria);
     exigir(dados.contaId !== dados.contaDestinoId, T.validacao.contasIguais);
     exigir(dados.valorDestino === undefined || (Number.isSafeInteger(dados.valorDestino) && dados.valorDestino > 0), T.validacao.valorPositivo);
-  } else exigir(!dados.contaDestinoId && dados.valorDestino === undefined);
+    if (dados.faturaVencimento) exigir(contas.some((c) => c.id === dados.contaDestinoId && c.tipo === "cartao"));
+  } else exigir(!dados.contaDestinoId && dados.valorDestino === undefined && !dados.faturaVencimento);
   if (dados.categoriaId) exigir(categorias.some((c) => c.id === dados.categoriaId && (dados.tipo === "transferencia" || c.tipo === dados.tipo)));
 }
 

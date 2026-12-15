@@ -24,12 +24,12 @@ export function chaveDescricao(descricao: string): string {
 export function detectarAssinaturas(transacoes: Transacao[], recorrentes: Recorrente[], ignoradas: string[]): CandidataAssinatura[] {
   const grupos = new Map<string, Transacao[]>();
   for (const t of transacoes) {
-    if (t.tipo !== "despesa" || t.recorrenteId || t.grupoParcelasId || t.ajuste) continue;
+    if (t.tipo !== "despesa" || t.prevista || t.recorrenteId || t.grupoParcelasId || t.ajuste) continue;
     const k = chaveDescricao(t.descricao);
     if (k.length < 3) continue;
     (grupos.get(k) ?? grupos.set(k, []).get(k)!).push(t);
   }
-  const cadastradas = new Set(recorrentes.map((r) => chaveDescricao(r.descricao)));
+  const cadastradas = new Set(recorrentes.filter((r) => r.tipo !== "receita").map((r) => chaveDescricao(r.descricao)));
   const resultado: CandidataAssinatura[] = [];
 
   for (const [k, lista] of grupos) {
@@ -66,8 +66,9 @@ export function detectarAssinaturas(transacoes: Transacao[], recorrentes: Recorr
 
 export function assinaturasComValorNovo(transacoes: Transacao[], recorrentes: Recorrente[]): Recorrente[] {
   return recorrentes.filter((r) => {
+    if (r.tipo === "receita") return false;
     const ultima = transacoes
-      .filter((t) => t.tipo === "despesa" && !t.recorrenteId && chaveDescricao(t.descricao) === chaveDescricao(r.descricao))
+      .filter((t) => t.tipo === "despesa" && !t.prevista && !t.recorrenteId && chaveDescricao(t.descricao) === chaveDescricao(r.descricao))
       .sort((a, b) => b.data.localeCompare(a.data))[0];
     return ultima && Math.abs(ultima.valor - r.valor) / Math.max(1, r.valor) > 0.02;
   });

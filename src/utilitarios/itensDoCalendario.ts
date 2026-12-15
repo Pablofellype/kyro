@@ -1,4 +1,4 @@
-import { addDays, addMonths, addWeeks, differenceInCalendarDays, eachDayOfInterval, endOfMonth, startOfMonth } from "date-fns";
+import { addDays, addMonths, addWeeks, differenceInCalendarDays, eachDayOfInterval } from "date-fns";
 import { T } from "../textos/textos";
 import { deISO, paraISO } from "./datas";
 import { formatarDinheiro } from "./dinheiro";
@@ -6,7 +6,7 @@ import type { Evento, Habito, Repeticao, RevisaoConteudo, Tarefa } from "../tipo
 import type { useOrganizacao } from "../estado/organizacao";
 import type { useRotina } from "../estado/rotina";
 import type { useEstudos } from "../estado/estudos";
-import type { useFinancas } from "../estado/financas";
+import { vencimentosDaRecorrencia, type useFinancas } from "../estado/financas";
 import { funcaoLigada, type Funcao } from "./funcoes";
 
 export type FonteDoCalendario = keyof typeof T.calendario.fontes;
@@ -154,11 +154,9 @@ export function itensDoCalendario(todos: DadosDoCalendario, de: string, ate: str
   for (const m of dados.metas) if (m.prazo && m.prazo >= de && m.prazo <= ate) lista.push({ id: m.id, titulo: m.nome, data: m.prazo, fonte: "metas" });
   for (const r of dados.recorrentes) {
     if (!r.ativa) continue;
-    let d = startOfMonth(deISO(de));
-    while (paraISO(d) <= ate) {
-      const dia = paraISO(new Date(d.getFullYear(), d.getMonth(), Math.min(r.dia, endOfMonth(d).getDate())));
-      if (dia >= de && dia <= ate && (r.frequencia === "mensal" || d.getMonth() + 1 === r.mesAnual)) lista.push({ id: `${r.id}-${dia}`, titulo: `${r.descricao} ${formatarDinheiro(r.valor, todos.contas?.find((c) => c.id === r.contaId)?.moeda ?? "BRL")}`, data: dia, fonte: "financas" });
-      d = addMonths(d, 1);
+    const moeda = todos.contas?.find((c) => c.id === r.contaId)?.moeda ?? "BRL";
+    for (const dia of vencimentosDaRecorrencia({ ...r, geradoAte: undefined }, ate, de, de)) {
+      lista.push({ id: `${r.id}-${dia}`, titulo: `${r.descricao} ${formatarDinheiro(r.valor, moeda)}`, data: dia, fonte: "financas" });
     }
   }
   return lista.sort((a, b) => `${a.data}${a.hora ?? "99"}`.localeCompare(`${b.data}${b.hora ?? "99"}`));

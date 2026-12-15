@@ -226,6 +226,10 @@ export interface Transacao {
   contaDestinoId?: string;
   valorDestino?: number;
   data: string;
+  vencimento?: string;
+  prevista?: boolean;
+  liquidadaEm?: string;
+  faturaVencimento?: string;
   recorrenteId?: string;
   grupoParcelasId?: string;
   parcela?: { numero: number; total: number };
@@ -238,12 +242,15 @@ export interface Recorrente {
   id: string;
   descricao: string;
   valor: number;
+  tipo?: "despesa" | "receita";
   categoriaId?: string;
   contaId: string;
   dia: number;
-  frequencia: "mensal" | "anual";
+  frequencia: "semanal" | "quinzenal" | "mensal" | "anual";
   mesAnual?: number;
   ativa: boolean;
+  inicio?: string;
+  confirmacao?: "manual" | "automatica";
   geradoAte?: string;
 }
 

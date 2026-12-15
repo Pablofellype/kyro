@@ -2,6 +2,7 @@ import type { VercelRequest, VercelResponse } from "@vercel/node";
 import { validarSessao } from "../src/servicos/autenticacao.js";
 import { ConflitoDadosUsuario, gravarDadosUsuario, lerBackupsDadosUsuario, lerDadosUsuarioComVersao, lerHistoricoDadosUsuario, lerVersaoDadosUsuario, restaurarBackupDadosUsuario, validarItensDadosUsuario, zerarDadosUsuario } from "../src/servicos/dadosUsuario.js";
 import { configurarCors } from "./cors.js";
+import { lerMudancasDadosUsuario, validarResumosDados, resumosDosItensDados } from "../src/servicos/dadosUsuario.js";
 
 function tokenDaRequisicao(req: VercelRequest): string {
   const valor = req.headers.authorization;
@@ -44,6 +45,9 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
   if (!usuario) return res.status(401).json({ erro: "nao_autenticado" });
 
   try {
+    if (req.method === "POST" && req.query.acao === "sincronizar") {
+      return res.status(200).json(await lerMudancasDadosUsuario(usuario.id, validarResumosDados(req.body?.resumos)));
+    }
     if (req.method === "GET") {
       if (req.query.acao === "historico") {
         const limite = typeof req.query.limite === "string" ? Number(req.query.limite) : 30;
@@ -82,9 +86,10 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     if (req.method === "POST") {
       const corpo = req.body && typeof req.body === "object" ? req.body : {};
       const versao = typeof corpo.versao === "string" ? corpo.versao : null;
-      const novaVersao = await gravarDadosUsuario(usuario.id, validarItensDadosUsuario(corpo.itens), versao, clienteDaRequisicao(req));
+      const itens = validarItensDadosUsuario(corpo.itens);
+      const novaVersao = await gravarDadosUsuario(usuario.id, itens, versao, clienteDaRequisicao(req));
       await avisarGatewayDados(usuario.id, novaVersao);
-      return res.status(200).json({ ok: true, versao: novaVersao });
+      return res.status(200).json({ ok: true, versao: novaVersao, resumos: resumosDosItensDados(itens) });
     }
 
     return res.status(405).json({ erro: "metodo_nao_permitido" });

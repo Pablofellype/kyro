@@ -2,7 +2,7 @@ import { WebSocketServer, WebSocket, type RawData } from "ws";
 import type { IncomingMessage, Server as HttpServer } from "node:http";
 import type { Duplex } from "node:stream";
 import { validarSessao } from "../src/servicos/autenticacao.ts";
-import { lerDadosUsuarioComVersao } from "../src/servicos/dadosUsuario.ts";
+import { lerDadosUsuarioComVersao, lerVersaoDadosUsuario } from "../src/servicos/dadosUsuario.ts";
 import { assinarMudancasWhatsapp, comWhatsappUsuario, iniciarWhatsapp, pacoteWhatsapp } from "./whatsapp/whatsapp.ts";
 
 const CAMINHO = "/api/ws";
@@ -11,12 +11,14 @@ const TEMPO_PARA_AUTENTICAR_MS = 10000;
 interface MensagemDeEntrada {
   tipo?: unknown;
   token?: unknown;
+  incremental?: unknown;
 }
 
 interface Conexao {
   socket: WebSocket;
   usuarioId: number | null;
   versao: string;
+  incremental: boolean;
   limiteAutenticacao: NodeJS.Timeout;
   consultando: boolean;
   consultaPendente: boolean;
@@ -48,6 +50,11 @@ async function enviarDadosSeMudaram(conexao: Conexao, forcar = false) {
   }
   conexao.consultando = true;
   try {
+    if (conexao.incremental) {
+      enviar(conexao, { tipo: "dados-alterados" });
+      return;
+    }
+    if (!forcar && await lerVersaoDadosUsuario(conexao.usuarioId) === conexao.versao) return;
     const atual = await lerDadosUsuarioComVersao(conexao.usuarioId);
     if (!forcar && atual.versao === conexao.versao) return;
     if (enviar(conexao, { tipo: "dados", versao: atual.versao, dados: atual.dados })) conexao.versao = atual.versao;
@@ -80,6 +87,7 @@ function tratarConexao(socket: WebSocket) {
     socket,
     usuarioId: null,
     versao: "",
+    incremental: false,
     limiteAutenticacao: setTimeout(() => socket.close(1008, "autenticacao_obrigatoria"), TEMPO_PARA_AUTENTICAR_MS),
     consultando: false,
     consultaPendente: false,
@@ -126,6 +134,7 @@ function tratarConexao(socket: WebSocket) {
       socket.close(1008, "autenticacao_obrigatoria");
       return;
     }
+    conexao.incremental = mensagem.incremental === true;
     void autenticar(mensagem.token).catch(() => socket.close(1011, "falha_autenticacao"));
   });
   socket.on("close", () => encerrar(conexao));

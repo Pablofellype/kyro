@@ -437,6 +437,42 @@
   color: var(--sucesso);
 }
 
+.estilo-sistema .fin-previsao-linha {
+  display: grid;
+  grid-template-columns: 44px minmax(0, 1fr) auto auto;
+  align-items: center;
+  gap: 12px;
+  padding: 10px 0;
+  border-bottom: 1px solid var(--borda);
+}
+
+.estilo-sistema .fin-previsao-linha:last-child {
+  border-bottom: 0;
+}
+
+.estilo-sistema .fin-previsao-acoes,
+.estilo-sistema .fin-fim-do-mes {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.estilo-sistema .fin-fim-do-mes {
+  color: var(--texto-2);
+  cursor: pointer;
+}
+
+@media (max-width: 620px) {
+  .estilo-sistema .fin-previsao-linha {
+    grid-template-columns: 38px minmax(0, 1fr) auto;
+  }
+
+  .estilo-sistema .fin-previsao-acoes {
+    grid-column: 2 / -1;
+    justify-content: flex-end;
+  }
+}
+
 /* Visão geral: bento */
 
 .estilo-sistema .fin-bento {

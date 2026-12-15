@@ -1,10 +1,16 @@
 import { getDb } from "./autenticacao.ts";
+import { createHash } from "node:crypto";
 
 const CHAVE_VALIDA = /^niko:[a-z0-9_-]{1,60}$/i;
 const CLIENTE_ID_VALIDO = /^[a-z0-9:_-]{8,120}$/i;
 const TAMANHO_MAXIMO = 20_000_000;
 
 export type ItensDadosUsuario = Record<string, string | null>;
+
+export function resumosDosItensDados(itens: ItensDadosUsuario): Record<string, string | null> {
+  return Object.fromEntries(Object.entries(itens).map(([chave, valor]) =>
+    [chave, valor === null ? null : createHash("md5").update(valor, "utf8").digest("hex")]));
+}
 
 export interface RegistroHistoricoDadosUsuario {
   versao: string;
@@ -79,30 +85,62 @@ export async function lerVersaoDadosUsuario(usuarioId: number): Promise<string> 
   return String(revisoes[0]?.versao ?? "0");
 }
 
-export async function lerDadosUsuarioComVersao(usuarioId: number): Promise<{ dados: Record<string, string>; versao: string }> {
+export function validarResumosDados(valor: unknown): Record<string, string> {
+  if (!valor || typeof valor !== "object" || Array.isArray(valor)) throw new Error("resumos_invalidos");
+  const entradas = Object.entries(valor);
+  if (entradas.length > 2000) throw new Error("resumos_invalidos");
+  for (const [chave, resumo] of entradas) {
+    validarChave(chave);
+    if (typeof resumo !== "string" || !/^[a-f0-9]{32}$/.test(resumo)) throw new Error("resumos_invalidos");
+  }
+  return Object.fromEntries(entradas);
+}
+
+// A comparação ocorre no Postgres: valores inalterados não saem do Neon.
+// Um único snapshot SQL mantém versão, exclusões e valores consistentes.
+// Os resumos não são credenciais; servem apenas para comparar conteúdo.
+export async function lerMudancasDadosUsuario(usuarioId: number, resumos: Record<string, string>) {
+  const sql = getDb();
+  const linhas = await sql`
+    WITH conhecidos AS (
+      SELECT key AS chave, value AS resumo FROM jsonb_each_text(${JSON.stringify(resumos)}::jsonb)
+    ), atuais AS MATERIALIZED (
+      SELECT chave, valor, md5(valor) AS resumo FROM dados_usuario WHERE usuario_id = ${usuarioId}
+    )
+    SELECT
+      COALESCE((SELECT versao FROM dados_usuario_revisoes WHERE usuario_id = ${usuarioId}), '0') AS versao,
+      COALESCE((SELECT jsonb_object_agg(a.chave, a.valor) FROM atuais a
+        LEFT JOIN conhecidos c ON c.chave = a.chave WHERE c.resumo IS DISTINCT FROM a.resumo), '{}'::jsonb) AS dados,
+      COALESCE((SELECT jsonb_object_agg(chave, resumo) FROM atuais), '{}'::jsonb) AS resumos,
+      COALESCE((SELECT jsonb_agg(c.chave) FROM conhecidos c
+        WHERE NOT EXISTS (SELECT 1 FROM atuais a WHERE a.chave = c.chave)), '[]'::jsonb) AS removidas
+  `;
+  const linha = linhas[0];
+  const dados = (linha?.dados ?? {}) as Record<string, string>;
+  const removidas = (linha?.removidas ?? []) as string[];
+  return { incremental: true as const, alterado: Object.keys(dados).length > 0 || removidas.length > 0,
+    versao: String(linha?.versao ?? "0"), dados, removidas, resumos: (linha?.resumos ?? {}) as Record<string, string> };
+}
+
+async function garantirRevisaoDadosUsuario(usuarioId: number): Promise<void> {
   const sql = getDb();
   await sql`
     INSERT INTO dados_usuario_revisoes (usuario_id, versao)
     VALUES (${usuarioId}, '0')
     ON CONFLICT (usuario_id) DO NOTHING
   `;
-  const linhas = await sql`
-    SELECT chave, valor
-    FROM dados_usuario
-    WHERE usuario_id = ${usuarioId}
-    ORDER BY chave
-  `;
-  const revisoes = await sql`
-    SELECT versao
-    FROM dados_usuario_revisoes
-    WHERE usuario_id = ${usuarioId}
-    LIMIT 1
-  `;
-  const versao = String(revisoes[0]?.versao ?? "0");
-  return {
-    versao,
-    dados: Object.fromEntries(linhas.filter((linha) => typeof linha.valor === "string").map((linha) => [linha.chave, linha.valor])),
-  };
+}
+
+async function versaoParaGravar(usuarioId: number, esperada: string | null): Promise<string> {
+  if (esperada !== null) return esperada;
+  await garantirRevisaoDadosUsuario(usuarioId);
+  return lerVersaoDadosUsuario(usuarioId);
+}
+
+export async function lerDadosUsuarioComVersao(usuarioId: number) {
+  await garantirRevisaoDadosUsuario(usuarioId);
+  const { dados, versao, resumos } = await lerMudancasDadosUsuario(usuarioId, {});
+  return { dados, versao, resumos };
 }
 
 async function gravarSemAuditoria(sql: ReturnType<typeof getDb>, usuarioId: number, itens: ItensDadosUsuario, esperado: string): Promise<string> {
@@ -166,7 +204,7 @@ async function zerarSemAuditoria(sql: ReturnType<typeof getDb>, usuarioId: numbe
 export async function gravarDadosUsuario(usuarioId: number, bruto: unknown, versaoEsperada: string | null = null, clienteId: string | null = null): Promise<string> {
   const itens = validarItensDadosUsuario(bruto);
   const sql = getDb();
-  const esperado = versaoEsperada ?? (await lerDadosUsuarioComVersao(usuarioId)).versao;
+  const esperado = await versaoParaGravar(usuarioId, versaoEsperada);
   const cliente = normalizarClienteId(clienteId);
   try {
     const resultado = await sql`
@@ -241,7 +279,7 @@ export async function gravarDadosUsuario(usuarioId: number, bruto: unknown, vers
 
 export async function zerarDadosUsuario(usuarioId: number, versaoEsperada: string | null = null, clienteId: string | null = null): Promise<string> {
   const sql = getDb();
-  const esperado = versaoEsperada ?? (await lerDadosUsuarioComVersao(usuarioId)).versao;
+  const esperado = await versaoParaGravar(usuarioId, versaoEsperada);
   const cliente = normalizarClienteId(clienteId);
   try {
     const resultado = await sql`
@@ -350,7 +388,7 @@ export async function lerBackupsDadosUsuario(usuarioId: number, limite = LIMITE_
 export async function restaurarBackupDadosUsuario(usuarioId: number, backupId: number, versaoEsperada: string | null = null, clienteId: string | null = null): Promise<string> {
   if (!Number.isSafeInteger(backupId) || backupId <= 0) throw new Error("backup_invalido");
   const sql = getDb();
-  const esperado = versaoEsperada ?? (await lerDadosUsuarioComVersao(usuarioId)).versao;
+  const esperado = await versaoParaGravar(usuarioId, versaoEsperada);
   const cliente = normalizarClienteId(clienteId);
   const resultado = await sql`
     WITH origem AS (

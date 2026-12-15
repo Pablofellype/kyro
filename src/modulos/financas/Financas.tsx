@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from "react";
-import { addDays, addMonths, differenceInCalendarDays, format, getDaysInMonth, setDate, startOfMonth } from "date-fns";
+import { addDays, addMonths, differenceInCalendarDays, differenceInCalendarMonths, format, getDaysInMonth, setDate, startOfMonth } from "date-fns";
 import {
   Plus, Trash2, Pencil, Upload, Download, ArrowDownLeft, ArrowUpRight, ArrowLeftRight, ArrowRight, Wallet, CreditCard, PiggyBank, Banknote, Landmark, Repeat,
   ShoppingCart, BarChart3, X, Check, Scale, Tags, Search, ChevronLeft, ChevronRight, Split, Car, House, HeartPulse, Popcorn, Utensils, GraduationCap, Receipt, FileUp,
@@ -9,8 +9,9 @@ import { CabecalhoAba } from "../../componentes/CabecalhoAba";
 import { Botao, Campo, Modal, Segmentado, Vazio, ConfirmarModal, AvisoFaixa, CaixaMarcar, Alternador } from "../../componentes/basicos";
 import { Paginacao, usarPaginacao } from "../../componentes/Paginacao";
 import {
-  useFinancas, saldoDaConta, gastoPorCategoria, receitasDoMes, gastosDoMes, parteDoUsuario, saldosComPessoas, simplificarDividas, dataDeCaixa, EU, CORES_CATEGORIA, geradoAteInicial,
-  moedaDaConta, cotacoesDe, valorEmReais, saldoDaContaEmReais, contasEmOutraMoeda,
+  useFinancas, saldoDaConta, gastoPorCategoria, receitasDoMes, gastosDoMes, parteDoUsuario, saldosComPessoas, simplificarDividas, dataNoRegime, tipoNoCaixa, EU, CORES_CATEGORIA,
+  faturasDoCartao, limiteUsadoDoCartao, previsaoDoMes, transacaoPendente,
+  moedaDaConta, cotacoesDe, valorEmReais, receitaEmReais, saldoDaContaEmReais, contasEmOutraMoeda,
 } from "../../estado/financas";
 import { useInterface } from "../../estado/interface";
 import { useConfig } from "../../estado/configuracoes";
@@ -33,10 +34,11 @@ import type { Categoria, Conta, Moeda, Recorrente, TipoConta, TipoTransacao, Tra
 
 type Aba = keyof typeof T.financas.abas;
 type Modo = "competencia" | "caixa";
+type MovimentoPrevisto = ReturnType<typeof previsaoDoMes>["movimentos"][number];
 type EstiloComVariaveis = CSSProperties & Record<`--${string}`, string>;
 
 const GRUPOS_ABA: { nome: string; abas: Aba[] }[] = [
-  { nome: T.financas.grupos.visao, abas: ["visao", "relatorios"] },
+  { nome: T.financas.grupos.visao, abas: ["visao", "previsao", "relatorios"] },
   { nome: T.financas.grupos.movimento, abas: ["transacoes", "contas", "cartoes"] },
   { nome: T.financas.grupos.planejamento, abas: ["orcamento", "recorrentes", "economia"] },
   { nome: T.financas.grupos.pessoas, abas: ["divisao", "compras"] },
@@ -167,26 +169,17 @@ function nomeCategoria(id: string | undefined, categorias: { id: string; nome: s
 }
 
 function exportarTransacoes(fin: ReturnType<typeof useFinancas.getState>) {
+  const hoje = hojeISO();
   const cabecalho = [T.financas.data, T.financas.tipoConta, T.financas.descricao, T.financas.categoria, T.financas.conta, T.financas.valor].join(";");
   const linhas = fin.transacoes
-    .slice()
+    .filter((t) => !transacaoPendente(t, hoje))
     .sort((a, b) => a.data.localeCompare(b.data))
     .map((t) => [t.data, T.financas.tipos[t.tipo], `"${t.descricao.replace(/"/g, "'")}"`, nomeCategoria(t.categoriaId, fin.categorias), fin.contas.find((c) => c.id === t.contaId)?.nome ?? "", centavosParaCampo(t.tipo === "despesa" ? -t.valor : t.valor)].join(";"));
   void exportarArquivo(`niko-transacoes-${hojeISO()}.csv`, [cabecalho, ...linhas].join("\n"), { tipo: "text/csv" });
 }
 
-function proximaOcorrencia(r: Pick<Recorrente, "dia" | "frequencia" | "mesAnual">, hoje: Date) {
-  const naData = (base: Date) => setDate(base, Math.min(r.dia, getDaysInMonth(base)));
-  if (r.frequencia === "anual" && r.mesAnual) {
-    const desteAno = naData(new Date(hoje.getFullYear(), r.mesAnual - 1, 1));
-    return desteAno < hoje ? naData(new Date(hoje.getFullYear() + 1, r.mesAnual - 1, 1)) : desteAno;
-  }
-  const desteMes = naData(startOfMonth(hoje));
-  return desteMes < hoje ? naData(addMonths(startOfMonth(hoje), 1)) : desteMes;
-}
-
 function quandoFalta(dias: number) {
-  return dias === 0 ? T.datas.hoje : dias === 1 ? T.datas.amanha : T.datas.emDias(dias);
+  return dias < 0 ? T.financas.previsao.atrasada : dias === 0 ? T.datas.hoje : dias === 1 ? T.datas.amanha : T.datas.emDias(dias);
 }
 
 function IconeTransacao({ t, categoria }: { t: Transacao; categoria?: Categoria }) {
@@ -199,7 +192,7 @@ function IconeTransacao({ t, categoria }: { t: Transacao; categoria?: Categoria 
   );
 }
 
-function FormTransacao({ aberto, aoFechar, editando }: { aberto: boolean; aoFechar: () => void; editando?: Transacao | null }) {
+function FormTransacao({ aberto, aoFechar, editando, planejar = false, mes }: { aberto: boolean; aoFechar: () => void; editando?: Transacao | null; planejar?: boolean; mes?: string }) {
   const fin = useFinancas();
   const contas = fin.contas.filter((c) => !c.arquivada);
   const [tipo, setTipo] = useState<TipoTransacao>("despesa");
@@ -210,6 +203,9 @@ function FormTransacao({ aberto, aoFechar, editando }: { aberto: boolean; aoFech
   const [contaId, setContaId] = useState("");
   const [destinoId, setDestinoId] = useState("");
   const [data, setData] = useState(hojeISO());
+  const [prevista, setPrevista] = useState(false);
+  const [vencimento, setVencimento] = useState("");
+  const [liquidadaEm, setLiquidadaEm] = useState("");
   const [parcelas, setParcelas] = useState("1");
   const [valorDestino, setValorDestino] = useState("");
   const [erros, setErros] = useState<Record<string, string>>({});
@@ -218,6 +214,9 @@ function FormTransacao({ aberto, aoFechar, editando }: { aberto: boolean; aoFech
     if (!aberto) return;
     setErros({});
     setNovaCategoria("");
+    setPrevista(editando ? Boolean(editando.prevista) : planejar);
+    setLiquidadaEm(editando?.liquidadaEm ?? "");
+    setVencimento(editando?.vencimento ?? "");
     setValorDestino(editando?.valorDestino ? centavosParaCampo(editando.valorDestino) : "");
     if (editando) {
       setTipo(editando.tipo);
@@ -235,10 +234,10 @@ function FormTransacao({ aberto, aoFechar, editando }: { aberto: boolean; aoFech
       setCategoriaId("");
       setContaId(contas[0]?.id ?? "");
       setDestinoId(contas[1]?.id ?? "");
-      setData(hojeISO());
+      setData(planejar && mes && mes > hojeISO().slice(0, 7) ? `${mes}-01` : hojeISO());
       setParcelas("1");
     }
-  }, [aberto, editando]);
+  }, [aberto, editando, planejar, mes]);
 
   const tipoCategoria = tipo === "receita" ? "receita" : "despesa";
   const sugerida = !categoriaId && !novaCategoria && descricao ? fin.categorias.find((c) => c.id === fin.categorizar(descricao) && c.tipo === tipoCategoria)?.id : undefined;
@@ -246,6 +245,10 @@ function FormTransacao({ aberto, aoFechar, editando }: { aberto: boolean; aoFech
   const cotacoes = cotacoesDe(fin);
   const moeda = moedaDaConta(contas, contaId);
   const moedaDestino = moedaDaConta(contas, destinoId);
+  const compraNoCartao = tipo === "despesa" && contas.some((c) => c.id === contaId && c.tipo === "cartao");
+  const pendente = !compraNoCartao && (prevista || (!editando?.liquidadaEm && data > hojeISO()));
+  const soDataPrevista = pendente && tipo !== "despesa";
+  const dataPrevista = vencimento || data;
   const entreMoedas = tipo === "transferencia" && !!destinoId && moeda !== moedaDestino;
   const valorDigitado = lerValorEmCentavos(valor) ?? 0;
   const destinoSugerido = entreMoedas && valorDigitado > 0 ? converter(valorDigitado, moeda, moedaDestino, cotacoes) : 0;
@@ -269,6 +272,9 @@ function FormTransacao({ aberto, aoFechar, editando }: { aberto: boolean; aoFech
     if (!contaId) novos.conta = T.validacao.contaObrigatoria;
     if (tipo === "transferencia" && (!destinoId || destinoId === contaId)) novos.destino = T.validacao.contasIguais;
     if (!dataValida(data)) novos.data = T.validacao.dataInvalida;
+    if (pendente && vencimento && !dataValida(vencimento)) novos.vencimento = T.validacao.dataInvalida;
+    if (editando?.liquidadaEm && !dataValida(liquidadaEm)) novos.liquidadaEm = T.validacao.dataInvalida;
+    else if (liquidadaEm > hojeISO()) novos.liquidadaEm = T.financas.previsao.dataFutura;
     const n = Number(parcelas);
     if (!Number.isInteger(n) || n < 1 || n > 48) novos.parcelas = T.validacao.entre(1, 48);
     if (!editando && tipo === "despesa" && v.valor != null && v.valor < n) novos.parcelas = T.validacao.parcelasSemValor;
@@ -285,7 +291,11 @@ function FormTransacao({ aberto, aoFechar, editando }: { aberto: boolean; aoFech
       contaId,
       contaDestinoId: tipo === "transferencia" ? destinoId : undefined,
       valorDestino: destinoFinal,
-      data,
+      data: soDataPrevista ? dataPrevista : data,
+      prevista: pendente || undefined,
+      vencimento: pendente ? dataPrevista : editando?.vencimento,
+      liquidadaEm: pendente ? undefined : liquidadaEm || undefined,
+      faturaVencimento: tipo === "transferencia" && destinoId === editando?.contaDestinoId ? editando?.faturaVencimento : undefined,
     };
     if (editando) fin.atualizarTransacao(editando.id, dados);
     else {
@@ -315,6 +325,17 @@ function FormTransacao({ aberto, aoFechar, editando }: { aberto: boolean; aoFech
             { valor: "transferencia", rotulo: T.financas.tipos.transferencia, icone: <ArrowLeftRight size={13} /> },
           ]}
         />
+        {!compraNoCartao && !editando?.liquidadaEm && (
+          <Segmentado<"confirmado" | "previsto">
+            rotulo={T.financas.previsao.situacao}
+            valor={pendente ? "previsto" : "confirmado"}
+            aoMudar={(s) => {
+              setPrevista(s === "previsto");
+              if (s === "confirmado" && data > hojeISO()) setData(hojeISO());
+            }}
+            opcoes={[{ valor: "confirmado", rotulo: T.financas.previsao.confirmado }, { valor: "previsto", rotulo: T.financas.previsao.planejada }]}
+          />
+        )}
         <CampoDinheiro id="t-valor" rotulo={T.financas.valor} valor={valor} aoMudar={setValor} erro={erros.valor} obrigatorio moeda={moeda} dica={equivalente || undefined} />
         <Campo id="t-desc" rotulo={T.financas.descricao} obrigatorio erro={erros.descricao}>
           <input id="t-desc" className="campo" value={descricao} maxLength={120} aria-invalid={!!erros.descricao} onChange={(e) => setDescricao(e.target.value)} />
@@ -354,8 +375,8 @@ function FormTransacao({ aberto, aoFechar, editando }: { aberto: boolean; aoFech
           )}
         </div>
         <div className="formulario-linha fin-duas">
-          <Campo id="t-data" rotulo={T.financas.data} obrigatorio erro={erros.data}>
-            <input id="t-data" type="date" className="campo" value={data} aria-invalid={!!erros.data} onChange={(e) => setData(e.target.value)} />
+          <Campo id="t-data" rotulo={compraNoCartao ? T.financas.previsao.dataCompra : soDataPrevista ? T.financas.previsao.vencimento : T.financas.previsao.dataLancamento} obrigatorio erro={erros.vencimento || erros.data}>
+            <input id="t-data" type="date" className="campo" value={soDataPrevista ? dataPrevista : data} aria-invalid={!!(erros.vencimento || erros.data)} onChange={(e) => soDataPrevista ? setVencimento(e.target.value) : setData(e.target.value)} />
           </Campo>
           {tipo === "despesa" && !editando && (
             <Campo id="t-parc" rotulo={T.financas.parcelas} erro={erros.parcelas} dica={T.financas.parcelasDica}>
@@ -363,6 +384,16 @@ function FormTransacao({ aberto, aoFechar, editando }: { aberto: boolean; aoFech
             </Campo>
           )}
         </div>
+        {pendente && !soDataPrevista && (
+          <Campo id="t-vencimento" rotulo={T.financas.previsao.vencimento} erro={erros.vencimento}>
+            <input id="t-vencimento" type="date" className="campo" value={vencimento || data} onChange={(e) => setVencimento(e.target.value)} />
+          </Campo>
+        )}
+        {editando?.liquidadaEm && (
+          <Campo id="t-liquidada" rotulo={T.financas.previsao.dataReal} obrigatorio erro={erros.liquidadaEm}>
+            <input id="t-liquidada" type="date" className="campo" max={hojeISO()} value={liquidadaEm} onChange={(e) => setLiquidadaEm(e.target.value)} />
+          </Campo>
+        )}
         {entreMoedas && (
           <CampoDinheiro
             id="t-valor-destino"
@@ -399,6 +430,7 @@ function LinhaTransacao({ t, aoEditar, comData }: { t: Transacao; aoEditar: () =
         <span className="fin-transacao-desc">
           <span className="cortar">{t.descricao}</span>
           {comData && parcela}
+          {t.prevista && <span className="fin-chip">{T.financas.previsao.planejada}</span>}
         </span>
         {!comData && (
           <span className="fin-transacao-sub">
@@ -689,27 +721,29 @@ function BarraDeCotacao() {
   );
 }
 
-function VisaoGeral({ modo, mes }: { modo: Modo; mes: string }) {
+function VisaoGeral({ modo, mes, aoAbrirPrevisao }: { modo: Modo; mes: string; aoAbrirPrevisao: () => void }) {
   const fin = useFinancas();
+  const diaAtual = hojeISO();
   const gastos = gastoPorCategoria(fin, mes, modo);
-  const entradas = somar(receitasDoMes(fin, mes), (t) => valorEmReais(t, fin));
+  const entradas = somar(receitasDoMes(fin, mes, modo), (t) => receitaEmReais(t, fin));
   const saidas = somar([...gastos.values()], (v) => v);
   const contasAtivas = fin.contas.filter((c) => !c.arquivada);
-  const saldoTotal = somar(contasAtivas, (c) => saldoDaContaEmReais(fin, c.id));
+  const saldoTotal = somar(contasAtivas.filter((c) => c.tipo !== "cartao"), (c) => saldoDaContaEmReais(fin, c.id, diaAtual));
   const aReceber = somar([...saldosComPessoas(fin).values()].filter((v) => v > 0), (v) => v);
   const liquido = entradas - saidas;
   const textoSaldo = formatarDinheiro(saldoTotal);
   const virgula = textoSaldo.lastIndexOf(",");
   const privacidade = useConfig((s) => s.privacidade);
   const [saldosVisiveis, setSaldosVisiveis] = useState(!privacidade);
-  const seriesDoGrafico = useMemo(() => seriesDoSaldo(fin, deISO(hojeISO())), [fin.contas, fin.transacoes, fin.cotacoes]);
+  const seriesDoGrafico = useMemo(() => seriesDoSaldo(fin, deISO(diaAtual)), [fin.contas, fin.transacoes, fin.cotacoes, diaAtual]);
   const contasNaCarteira = contasAtivas
+    .filter((c) => c.tipo !== "cartao")
     .map((c) => ({ id: c.id, nome: c.nome, cor: c.cor, saldo: saldoDaContaEmReais(fin, c.id) }))
     .sort((a, b) => b.saldo - a.saldo);
 
   const serie = Array.from({ length: 6 }, (_, i) => format(addMonths(deISO(`${mes}-01`), i - 5), "yyyy-MM")).map((m) => ({
     mes: m,
-    entradas: somar(receitasDoMes(fin, m), (t) => valorEmReais(t, fin)),
+    entradas: somar(receitasDoMes(fin, m, modo), (t) => receitaEmReais(t, fin)),
     saidas: somar([...gastoPorCategoria(fin, m, modo).values()], (v) => v),
   }));
   const maximo = Math.max(1, ...serie.flatMap((s) => [s.entradas, s.saidas]));
@@ -730,15 +764,8 @@ function VisaoGeral({ modo, mes }: { modo: Modo; mes: string }) {
     })
     .join(", ");
 
-  const hoje = deISO(hojeISO());
-  const proximas = fin.recorrentes
-    .filter((r) => r.ativa)
-    .map((r) => {
-      const data = proximaOcorrencia(r, hoje);
-      return { ...r, data, falta: differenceInCalendarDays(data, hoje) };
-    })
-    .sort((a, b) => a.falta - b.falta)
-    .slice(0, 5);
+  const hoje = deISO(diaAtual);
+  const proximas = previsaoDoMes(fin, mes, diaAtual).movimentos.slice(0, 5);
 
   return (
     <>
@@ -848,24 +875,29 @@ function VisaoGeral({ modo, mes }: { modo: Modo; mes: string }) {
         </article>
 
         <article className="fin-bloco">
-          <CabecalhoBloco titulo={T.financas.proximasContas} />
+          <CabecalhoBloco titulo={T.financas.previsao.pendencias}>
+            <Botao pequeno onClick={aoAbrirPrevisao}>{T.financas.previsao.abrir}</Botao>
+          </CabecalhoBloco>
           {proximas.length === 0 ? (
-            <p className="fin-dica">{T.financas.semRecorrentes}</p>
+            <p className="fin-dica">{T.financas.previsao.semMovimentos}</p>
           ) : (
             <div className="fin-proximas">
-              {proximas.map((r) => (
-                <div key={r.id} className="fin-proxima" data-urgente={r.falta <= 3 ? "sim" : undefined}>
+              {proximas.map((r) => {
+                const falta = differenceInCalendarDays(deISO(r.data), hoje);
+                return (
+                <div key={r.id} className="fin-proxima" data-urgente={r.tipo === "despesa" && falta <= 3 ? "sim" : undefined}>
                   <span className="fin-proxima-dia">
-                    <span className="fin-proxima-numero">{formatarData(r.data, "d")}</span>
-                    <span className="fin-proxima-mes">{formatarData(r.data, "MMM")}</span>
+                    <span className="fin-proxima-numero">{formatar(r.data, "d")}</span>
+                    <span className="fin-proxima-mes">{formatar(r.data, "MMM")}</span>
                   </span>
                   <span className="fin-proxima-textos">
                     <span className="cortar">{r.descricao}</span>
-                    <span className="fin-proxima-quando">{quandoFalta(r.falta)}</span>
+                    <span className="fin-proxima-quando">{quandoFalta(falta)}</span>
                   </span>
-                  <span className="fin-proxima-valor numero privado"><ValorNaMoeda centavos={r.valor} moeda={moedaDaConta(fin.contas, r.contaId)} /></span>
+                  <span className="fin-proxima-valor numero privado"><ValorNaMoeda centavos={r.valor} moeda={moedaDaConta(fin.contas, r.contaId)} sinal={r.tipo === "receita" ? "+" : r.tipo === "despesa" ? "-" : ""} /></span>
                 </div>
-              ))}
+                );
+              })}
             </div>
           )}
         </article>
@@ -875,7 +907,7 @@ function VisaoGeral({ modo, mes }: { modo: Modo; mes: string }) {
         <section className="fin-contas-faixa">
           {contasAtivas.map((c) => {
             const saldo = saldoDaConta(fin, c.id);
-            const uso = c.tipo === "cartao" && c.limite ? Math.max(0, -saldo) / c.limite : 0;
+            const uso = c.tipo === "cartao" && c.limite ? limiteUsadoDoCartao(fin, c.id, diaAtual) / c.limite : 0;
             return (
               <div key={c.id} className="fin-conta-mini" data-cartao={c.tipo === "cartao" ? "sim" : undefined} style={variaveis({ "--cor-conta": c.cor })}>
                 <span className="fin-conta-mini-topo">
@@ -908,23 +940,125 @@ function VisaoGeral({ modo, mes }: { modo: Modo; mes: string }) {
   );
 }
 
-function Transacoes({ mes, buscaInicial, aoImportar }: { mes: string; buscaInicial?: string; aoImportar: () => void }) {
+function Previsao({ mes, aoPlanejar, aoAbrirRecorrentes, aoAbrirFatura }: { mes: string; aoPlanejar: () => void; aoAbrirRecorrentes: () => void; aoAbrirFatura: (mes: string) => void }) {
+  const fin = useFinancas();
+  const [editando, setEditando] = useState<Transacao | null>(null);
+  const [confirmando, setConfirmando] = useState<MovimentoPrevisto | null>(null);
+  const [data, setData] = useState("");
+  const [erro, setErro] = useState("");
+  const hoje = hojeISO();
+  const { movimentos, entradas, saidas, saldoProjetado } = previsaoDoMes(fin, mes, hoje);
+  const P = T.financas.previsao;
+  const acao = confirmando?.tipo === "receita" ? P.confirmarRecebimento : confirmando?.tipo === "transferencia" ? P.confirmarTransferencia : P.confirmarPagamento;
+
+  const confirmar = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!confirmando) return;
+    if (!dataValida(data)) return setErro(T.validacao.dataInvalida);
+    if (data > hoje) return setErro(P.dataFutura);
+    try {
+      if ("recorrenteId" in confirmando) fin.confirmarRecorrencia(confirmando.recorrenteId, confirmando.data, data);
+      else if ("transacao" in confirmando) fin.confirmarTransacao(confirmando.transacao.id, data);
+      setConfirmando(null);
+      void tocarSom("approve");
+    } catch (x) {
+      setErro((x as Error).message);
+    }
+  };
+
+  return (
+    <section className="fin-secao">
+      <BarraDeCotacao />
+      <div className="fin-hero">
+        <div className="fin-hero-celula">
+          <span className="rotulo-secao">{P.entrada}</span>
+          <span className="fin-hero-valor numero privado" data-tom="sucesso">{formatarDinheiro(entradas)}</span>
+        </div>
+        <div className="fin-hero-celula">
+          <span className="rotulo-secao">{P.saida}</span>
+          <span className="fin-hero-valor numero privado">{formatarDinheiro(saidas)}</span>
+        </div>
+        <div className="fin-hero-celula fin-hero-saldo">
+          <span className="rotulo-secao">{P.saldo}</span>
+          <span className="fin-hero-valor numero privado">{formatarDinheiro(saldoProjetado)}</span>
+        </div>
+      </div>
+      <div className="fin-painel">
+        <CabecalhoPainel titulo={P.pendencias}>
+          <Botao pequeno onClick={aoAbrirRecorrentes}>{T.financas.abas.recorrentes}</Botao>
+          <Botao pequeno variante="primario" icone={<Plus size={12} />} onClick={aoPlanejar}>{P.planejar}</Botao>
+        </CabecalhoPainel>
+        {movimentos.length === 0 && <Vazio titulo={P.semMovimentos} />}
+        {movimentos.map((m) => (
+          <div className="fin-previsao-linha" key={m.id}>
+            <span className="fin-proxima-dia">
+              <span className="fin-proxima-numero">{formatar(m.data, "d")}</span>
+              <span className="fin-proxima-mes">{formatar(m.data, "MMM")}</span>
+            </span>
+            <span className="fin-proxima-textos">
+              <span className="cortar">{m.descricao}</span>
+              <span className="fin-proxima-quando">{m.data < hoje ? P.atrasada : fin.contas.find((c) => c.id === m.contaId)?.nome}</span>
+            </span>
+            <span className="fin-transacao-valor numero privado" data-tipo={m.tipo}>
+              <ValorNaMoeda centavos={m.valor} moeda={moedaDaConta(fin.contas, m.contaId)} sinal={m.tipo === "receita" ? "+" : m.tipo === "despesa" ? "-" : ""} />
+            </span>
+            <div className="fin-previsao-acoes">
+              {"transacao" in m && (
+                <Botao pequeno soIcone variante="fantasma" icone={<Pencil size={13} />} aria-label={T.geral.editar} onClick={() => setEditando(m.transacao)} />
+              )}
+              {"fatura" in m ? (
+                m.temComprasRegistradas && <Botao pequeno onClick={() => aoAbrirFatura(m.data.slice(0, 7))}>{P.verFatura}</Botao>
+              ) : (
+                <Botao pequeno onClick={() => { setConfirmando(m); setData(hoje); setErro(""); }}>
+                  {m.tipo === "receita" ? P.confirmarRecebimento : m.tipo === "transferencia" ? P.confirmarTransferencia : P.confirmarPagamento}
+                </Botao>
+              )}
+            </div>
+          </div>
+        ))}
+      </div>
+      <FormTransacao aberto={!!editando} editando={editando} aoFechar={() => setEditando(null)} />
+      <Modal aberto={!!confirmando} titulo={acao} aoFechar={() => setConfirmando(null)}>
+        {confirmando && (
+          <form className="formulario fin-form" onSubmit={confirmar} noValidate>
+            <SubtituloModal>{confirmando.descricao}</SubtituloModal>
+            <ValorDestacado rotulo={T.financas.valor} valor={confirmando.valor} moeda={moedaDaConta(fin.contas, confirmando.contaId)} />
+            <Campo id="prev-data-real" rotulo={P.dataReal} obrigatorio erro={erro}>
+              <input id="prev-data-real" type="date" className="campo" value={data} max={hoje} onChange={(e) => { setData(e.target.value); setErro(""); }} />
+            </Campo>
+            <div className="formulario-acoes">
+              <Botao onClick={() => setConfirmando(null)}>{T.geral.cancelar}</Botao>
+              <Botao type="submit" variante="primario">{T.geral.confirmar}</Botao>
+            </div>
+          </form>
+        )}
+      </Modal>
+    </section>
+  );
+}
+
+function Transacoes({ mes, modo, buscaInicial, aoImportar }: { mes: string; modo: Modo; buscaInicial?: string; aoImportar: () => void }) {
   const fin = useFinancas();
   const [busca, setBusca] = useState(buscaInicial ?? "");
   const [conta, setConta] = useState("");
   const [categoria, setCategoria] = useState("");
   const [tipo, setTipo] = useState<TipoTransacao | "">("");
   const [editando, setEditando] = useState<Transacao | null>(null);
-  const lista = fin.transacoes
-    .filter((t) => (busca ? contem(t.descricao, busca) : t.data.startsWith(mes)))
-    .filter((t) => !conta || t.contaId === conta || t.contaDestinoId === conta)
-    .filter((t) => !categoria || t.categoriaId === categoria)
-    .filter((t) => !tipo || t.tipo === tipo)
-    .sort((a, b) => b.data.localeCompare(a.data) || b.criadaEm.localeCompare(a.criadaEm));
-  const paginas = usarPaginacao(lista, 40, `${mes}|${busca}|${conta}|${categoria}|${tipo}`);
-  const porDia = paginas.visiveis.reduce<Record<string, Transacao[]>>((acc, t) => ((acc[t.data] ??= []).push(t), acc), {});
-  const totalDoDia = (dia: string) => somar(lista.filter((t) => t.data === dia), (t) => (t.tipo === "receita" ? valorEmReais(t, fin) : t.tipo === "despesa" ? -valorEmReais(t, fin) : 0));
   const hoje = hojeISO();
+  const lista = fin.transacoes
+    .map((t) => ({ t, data: dataNoRegime(t, modo, hoje), tipoNoRegime: modo === "caixa" ? tipoNoCaixa(t, fin.contas) : t.tipo }))
+    .filter(({ t, data, tipoNoRegime }) => busca ? contem(t.descricao, busca) : tipoNoRegime && data.startsWith(mes))
+    .filter(({ t }) => !conta || t.contaId === conta || t.contaDestinoId === conta)
+    .filter(({ t }) => !categoria || t.categoriaId === categoria)
+    .filter(({ t }) => !tipo || t.tipo === tipo)
+    .sort((a, b) => b.data.localeCompare(a.data) || b.t.criadaEm.localeCompare(a.t.criadaEm));
+  const paginas = usarPaginacao(lista, 40, `${mes}|${modo}|${busca}|${conta}|${categoria}|${tipo}`);
+  const porDia = paginas.visiveis.reduce<Record<string, Transacao[]>>((acc, { t, data }) => ((acc[data] ??= []).push(t), acc), {});
+  const totalDoDia = (dia: string) => somar(lista.filter(({ data }) => data === dia), ({ t, tipoNoRegime }) => {
+    if (transacaoPendente(t, hoje)) return 0;
+    if (tipoNoRegime === "receita") return receitaEmReais(t, fin);
+    return tipoNoRegime === "despesa" ? -valorEmReais(t, fin) : 0;
+  });
   const ontem = paraISO(addDays(deISO(hoje), -1));
   const rotuloDia = (dia: string) => {
     const base = formatar(dia, "EEEE, d MMM");
@@ -1012,8 +1146,8 @@ function FormConta({ aberto, aoFechar, aoCriar, aviso }: { aberto: boolean; aoFe
     const f = Number(fechamento);
     const v = Number(vencimento);
     if (tipo === "cartao") {
-      if (!Number.isInteger(f) || f < 1 || f > 28) novos.fechamento = T.validacao.entre(1, 28);
-      if (!Number.isInteger(v) || v < 1 || v > 28) novos.vencimento = T.validacao.entre(1, 28);
+      if (!Number.isInteger(f) || f < 1 || f > 31) novos.fechamento = T.validacao.entre(1, 31);
+      if (!Number.isInteger(v) || v < 1 || v > 31) novos.vencimento = T.validacao.entre(1, 31);
     }
     const l = limite ? lerValorEmCentavos(limite) : 0;
     if (l == null) novos.limite = T.validacao.valorInvalido;
@@ -1153,12 +1287,18 @@ function Contas() {
   );
 }
 
-function Cartoes() {
+function Cartoes({ mesInicial }: { mesInicial?: string }) {
   const fin = useFinancas();
-  const cartoes = fin.contas.filter((c) => c.tipo === "cartao");
-  const [pagando, setPagando] = useState<{ cartao: Conta; valor: number; fatura: string } | null>(null);
+  const hoje = hojeISO();
+  const inicio = startOfMonth(deISO(hoje));
+  const cartoes = fin.contas.filter((c) => c.tipo === "cartao" && !c.arquivada);
+  const contasPagamento = fin.contas.filter((c) => c.tipo !== "cartao" && !c.arquivada);
+  const [pagando, setPagando] = useState<{ cartao: Conta; vencimento: string; valor: number; fatura: string } | null>(null);
   const [contaPagamento, setContaPagamento] = useState("");
-  const [deslocamento, setDeslocamento] = useState(0);
+  const [valorPagamento, setValorPagamento] = useState("");
+  const [dataPagamento, setDataPagamento] = useState(hoje);
+  const [erroPagamento, setErroPagamento] = useState("");
+  const [deslocamento, setDeslocamento] = useState(() => mesInicial ? differenceInCalendarMonths(deISO(`${mesInicial}-01`), inicio) : 0);
   const [editando, setEditando] = useState<Transacao | null>(null);
   if (cartoes.length === 0)
     return (
@@ -1167,13 +1307,12 @@ function Cartoes() {
       </div>
     );
 
-  const inicio = startOfMonth(deISO(hojeISO()));
-  const faturaDo = (c: Conta, desloc: number) => {
+  const faturaDo = (c: Conta, faturas: ReturnType<typeof faturasDoCartao>, desloc: number) => {
     const base = addMonths(inicio, desloc);
     const venc = setDate(base, Math.min(c.vencimentoDia ?? 10, getDaysInMonth(base)));
     const vencISO = paraISO(venc);
-    const compras = fin.transacoes.filter((t) => t.contaId === c.id && t.tipo === "despesa" && dataDeCaixa(t, fin.contas) === vencISO);
-    return { venc, vencISO, compras, total: somar(compras, (t) => t.valor) };
+    const fatura = faturas.get(vencISO) ?? { compras: [], total: 0, pago: 0 };
+    return { venc, vencISO, ...fatura, restante: fatura.total - fatura.pago };
   };
   const vizinhos = [-3, -2, -1, 0, 1].map((n) => deslocamento + n);
 
@@ -1185,8 +1324,9 @@ function Cartoes() {
         <Botao pequeno onClick={() => setDeslocamento((d) => d + 1)}>{T.geral.proximo}<ChevronRight size={12} /></Botao>
       </div>
       {cartoes.map((c) => {
-        const atual = faturaDo(c, deslocamento);
-        const usado = Math.max(0, -saldoDaConta(fin, c.id));
+        const faturas = faturasDoCartao(fin.transacoes, c, hoje);
+        const atual = faturaDo(c, faturas, deslocamento);
+        const usado = limiteUsadoDoCartao(fin, c.id, hoje);
         const uso = c.limite ? usado / c.limite : 0;
         const nomeFatura = T.financas.faturaDe(formatarData(atual.venc, "MMMM"));
         return (
@@ -1220,21 +1360,28 @@ function Cartoes() {
                 <span className="fin-fatura-resumo">
                   <span className="rotulo-secao">{T.financas.faturaRotulo(deslocamento === 0, nomeFatura)}</span>
                   <span className="fin-fatura-total numero privado"><ValorNaMoeda centavos={atual.total} moeda={moedaDaConta(fin.contas, c.id)} /></span>
+                  {atual.pago > 0 && <span className="fin-dica privado">{atual.restante > 0 ? <>{T.financas.previsao.emAberto} · {formatarDinheiro(atual.restante, moedaDaConta(fin.contas, c.id))}</> : T.financas.previsao.paga}</span>}
                   <span className="fin-dica">{T.financas.venceEm(formatar(atual.vencISO, "d 'de' MMM"))}</span>
                   <span className="fin-dica">{T.financas.cartaoSemDobro}</span>
                 </span>
                 <Botao
                   variante="primario"
                   className="fin-botao-alto"
-                  disabled={atual.total === 0}
-                  onClick={() => { setPagando({ cartao: c, valor: atual.total, fatura: nomeFatura }); setContaPagamento(fin.contas.find((x) => x.tipo !== "cartao")?.id ?? ""); }}
+                  disabled={atual.restante === 0 || contasPagamento.length === 0}
+                  onClick={() => {
+                    setPagando({ cartao: c, vencimento: atual.vencISO, valor: atual.restante, fatura: nomeFatura });
+                    setContaPagamento(contasPagamento[0]?.id ?? "");
+                    setValorPagamento(centavosParaCampo(atual.restante));
+                    setDataPagamento(hoje);
+                    setErroPagamento("");
+                  }}
                 >
                   {T.financas.pagarFatura}
                 </Botao>
               </div>
               <div className="fin-faturas" role="group" aria-label={T.financas.fatura}>
                 {vizinhos.map((d) => {
-                  const f = faturaDo(c, d);
+                  const f = faturaDo(c, faturas, d);
                   return (
                     <button key={d} type="button" className="fin-fatura-chip" aria-pressed={d === deslocamento} onClick={() => setDeslocamento(d)}>
                       <span>{formatarData(f.venc, "MMM")}</span>
@@ -1254,40 +1401,51 @@ function Cartoes() {
           const moedaCartao = moedaDaConta(fin.contas, pagando.cartao.id);
           const moedaPagamento = moedaDaConta(fin.contas, contaPagamento);
           const cotacoes = cotacoesDe(fin);
-          const debito = converter(pagando.valor, moedaCartao, moedaPagamento, cotacoes);
-          const semCotacao = moedaCartao !== moedaPagamento && debito === 0;
+          const valor = lerValorEmCentavos(valorPagamento) ?? 0;
+          const debito = converter(valor, moedaCartao, moedaPagamento, cotacoes);
+          const semCotacao = valor > 0 && moedaCartao !== moedaPagamento && debito === 0;
           return (
-          <>
+          <form className="formulario fin-form" noValidate onSubmit={(e) => {
+            e.preventDefault();
+            if (!dataValida(dataPagamento)) return setErroPagamento(T.validacao.dataInvalida);
+            if (dataPagamento > hoje) return setErroPagamento(T.financas.previsao.dataFutura);
+            if (valor <= 0 || valor > pagando.valor) return setErroPagamento(T.financas.previsao.valorDaFatura);
+            try {
+              fin.pagarFatura(pagando.cartao.id, pagando.vencimento, contaPagamento, valor, dataPagamento);
+              setPagando(null);
+              void tocarSom("approve");
+            } catch (x) {
+              setErroPagamento((x as Error).message);
+            }
+          }}>
             <SubtituloModal>{T.financas.faturaSub(pagando.fatura, pagando.cartao.nome)}</SubtituloModal>
-            <div className="formulario fin-form">
-              <ValorDestacado rotulo={T.financas.valor} valor={pagando.valor} moeda={moedaCartao} />
+              <ValorDestacado rotulo={T.financas.previsao.emAberto} valor={pagando.valor} moeda={moedaCartao} />
+              <CampoDinheiro id="pf-valor" rotulo={T.financas.valor} obrigatorio valor={valorPagamento} aoMudar={setValorPagamento} moeda={moedaCartao} />
+              <Campo id="pf-data" rotulo={T.financas.previsao.dataReal} obrigatorio>
+                <input id="pf-data" type="date" className="campo" value={dataPagamento} max={hoje} onChange={(e) => setDataPagamento(e.target.value)} />
+              </Campo>
               <Campo
                 id="pf-conta"
                 rotulo={T.financas.pagarCom}
                 erro={semCotacao ? T.financas.moedas.semCotacao : undefined}
-                dica={moedaCartao !== moedaPagamento && !semCotacao ? T.financas.moedas.pagarConvertido(formatarDinheiro(debito, moedaPagamento), formatarDinheiro(pagando.valor, moedaCartao)) : T.financas.pagarResumo(formatarDinheiro(pagando.valor, moedaCartao), pagando.cartao.nome)}
+                dica={moedaCartao !== moedaPagamento && !semCotacao && valor > 0 ? T.financas.moedas.pagarConvertido(formatarDinheiro(debito, moedaPagamento), formatarDinheiro(valor, moedaCartao)) : undefined}
               >
                 <select id="pf-conta" className="seletor" value={contaPagamento} onChange={(e) => setContaPagamento(e.target.value)}>
-                  {fin.contas.filter((x) => x.tipo !== "cartao").map((x) => <option key={x.id} value={x.id}>{x.nome}</option>)}
+                  {contasPagamento.map((x) => <option key={x.id} value={x.id}>{x.nome}</option>)}
                 </select>
               </Campo>
+              {erroPagamento && <AvisoFaixa tipo="alerta">{erroPagamento}</AvisoFaixa>}
               <div className="formulario-acoes">
                 <Botao onClick={() => setPagando(null)}>{T.geral.cancelar}</Botao>
                 <Botao
+                  type="submit"
                   variante="primario"
                   disabled={!contaPagamento || semCotacao}
-                  onClick={() => {
-                    const entreMoedas = moedaCartao !== moedaPagamento;
-                    fin.lancar({ tipo: "transferencia", valor: entreMoedas ? debito : pagando.valor, valorDestino: entreMoedas ? pagando.valor : undefined, descricao: T.financas.pagamentoFatura(pagando.cartao.nome), contaId: contaPagamento, contaDestinoId: pagando.cartao.id, data: hojeISO() });
-                    setPagando(null);
-                    void tocarSom("approve");
-                  }}
                 >
                   {T.financas.pagarFatura}
                 </Botao>
               </div>
-            </div>
-          </>
+          </form>
           );
         })()}
       </Modal>
@@ -1467,24 +1625,39 @@ function GerenciarCategorias() {
 function Recorrentes() {
   const fin = useFinancas();
   const [aberto, setAberto] = useState(false);
+  const [editando, setEditando] = useState<string>();
   const [descricao, setDescricao] = useState("");
   const [valor, setValor] = useState("");
-  const [dia, setDia] = useState("5");
-  const [frequencia, setFrequencia] = useState<"mensal" | "anual">("mensal");
+  const [tipo, setTipo] = useState<"despesa" | "receita">("despesa");
+  const [dia, setDia] = useState("31");
+  const [ultimoDia, setUltimoDia] = useState(true);
+  const [frequencia, setFrequencia] = useState<Recorrente["frequencia"]>("mensal");
   const [mesAnual, setMesAnual] = useState(String(new Date().getMonth() + 1));
+  const [inicio, setInicio] = useState(hojeISO());
+  const [confirmacao, setConfirmacao] = useState<"manual" | "automatica">("manual");
   const [contaId, setContaId] = useState("");
   const [categoriaId, setCategoriaId] = useState("");
   const [novaCategoria, setNovaCategoria] = useState("");
   const [erros, setErros] = useState<Record<string, string>>({});
+  const contas = fin.contas.filter((c) => !c.arquivada && (tipo !== "receita" || c.tipo !== "cartao"));
+  const cartao = contas.some((c) => c.id === contaId && c.tipo === "cartao");
+  const P = T.financas.previsao;
+  const temDiaDoMes = frequencia === "mensal" || frequencia === "anual";
   const candidatas = useMemo(() => detectarAssinaturas(fin.transacoes, fin.recorrentes, fin.assinaturasIgnoradas), [fin.transacoes, fin.recorrentes, fin.assinaturasIgnoradas]);
   const mudaram = useMemo(() => assinaturasComValorNovo(fin.transacoes, fin.recorrentes), [fin.transacoes, fin.recorrentes]);
 
-  const abrir = (pre?: { descricao: string; valor: number; dia: number; frequencia: "mensal" | "anual"; contaId: string; categoriaId?: string }) => {
+  const abrir = (pre?: Pick<Recorrente, "descricao" | "valor" | "dia" | "frequencia" | "contaId" | "categoriaId">, regra?: Recorrente) => {
+    setEditando(regra?.id);
     setDescricao(pre?.descricao ?? "");
     setValor(pre ? centavosParaCampo(pre.valor) : "");
-    setDia(String(pre?.dia ?? 5));
+    setTipo(regra?.tipo ?? "despesa");
+    setDia(String(pre?.dia ?? 31));
+    setUltimoDia((pre?.dia ?? 31) === 31);
     setFrequencia(pre?.frequencia ?? "mensal");
-    setContaId(pre?.contaId ?? fin.contas[0]?.id ?? "");
+    setMesAnual(String(regra?.mesAnual ?? (new Date().getMonth() + 1)));
+    setInicio(regra ? regra.inicio ?? "" : hojeISO());
+    setConfirmacao(regra ? regra.confirmacao ?? "automatica" : "manual");
+    setContaId(pre?.contaId ?? fin.contas.find((c) => !c.arquivada && c.tipo !== "cartao")?.id ?? fin.contas.find((c) => !c.arquivada)?.id ?? "");
     setCategoriaId(pre?.categoriaId ?? (pre ? fin.categorizar(pre.descricao) ?? "" : ""));
     setNovaCategoria("");
     setErros({});
@@ -1512,29 +1685,36 @@ function Recorrentes() {
       </div>
       <div className="fin-painel">
         <CabecalhoPainel titulo={T.financas.abas.recorrentes}>
-          <Botao pequeno className="fin-botao-suave fin-botao-medio" icone={<Plus size={12} />} disabled={fin.contas.length === 0} onClick={() => abrir()}>{T.financas.novaRecorrente}</Botao>
+          <Botao pequeno className="fin-botao-suave fin-botao-medio" icone={<Plus size={12} />} disabled={!fin.contas.some((c) => !c.arquivada)} onClick={() => abrir()}>{T.financas.novaRecorrente}</Botao>
         </CabecalhoPainel>
         {fin.recorrentes.length === 0 ? <Vazio titulo={T.financas.semRecorrentes} /> : fin.recorrentes.map((r) => (
           <div key={r.id} className="fin-recorrente" data-pausada={r.ativa ? undefined : "sim"}>
             <span className="fin-recorrente-dia">
-              <span className="numero">{String(r.dia).padStart(2, "0")}</span>
-              <span>{T.financas.diaCurto}</span>
+              {r.frequencia === "mensal" || r.frequencia === "anual" ? (
+                <>
+                  <span className="numero" title={r.dia === 31 ? P.ultimoDia : undefined}>{String(r.dia).padStart(2, "0")}</span>
+                  <span>{T.financas.diaCurto}</span>
+                </>
+              ) : <Repeat size={16} aria-hidden="true" />}
             </span>
             <span className="fin-recorrente-textos">
               <span className="cortar">{r.descricao}</span>
-              <span className="fin-recorrente-sub">{T.financas.recorrenteSub(r.frequencia === "mensal" ? T.financas.mensal : T.financas.anual, nomeCategoria(r.categoriaId, fin.categorias))}</span>
+              <span className="fin-recorrente-sub">
+                {T.financas.tipos[r.tipo ?? "despesa"]} · {P.frequencias[r.frequencia]} · {(r.frequencia === "mensal" || r.frequencia === "anual") && r.dia === 31 ? P.ultimoDia : nomeCategoria(r.categoriaId, fin.categorias)} · {r.confirmacao === "manual" ? P.modoManual : P.modoAutomatico}
+              </span>
             </span>
             <span className="fin-recorrente-valor numero privado"><ValorNaMoeda centavos={r.valor} moeda={moedaDaConta(fin.contas, r.contaId)} /></span>
             <span title={r.ativa ? T.financas.ativa : T.financas.pausada}>
               <Alternador ligado={r.ativa} rotulo={r.ativa ? T.financas.ativa : T.financas.pausada} aoMudar={(v) => fin.atualizarRecorrente(r.id, { ativa: v })} />
             </span>
             <span className="fin-acoes-ocultas">
+              <Botao pequeno soIcone variante="fantasma" icone={<Pencil size={13} />} aria-label={T.geral.editar} onClick={() => abrir(r, r)} />
               <Botao pequeno soIcone variante="fantasma" icone={<Trash2 size={13} />} aria-label={T.geral.excluir} onClick={() => fin.excluirRecorrente(r.id)} />
             </span>
           </div>
         ))}
       </div>
-      <Modal aberto={aberto} titulo={T.financas.novaRecorrente} aoFechar={() => setAberto(false)}>
+      <Modal aberto={aberto} titulo={editando ? T.geral.editar : T.financas.novaRecorrente} aoFechar={() => setAberto(false)}>
         <form
           className="formulario fin-form"
           noValidate
@@ -1544,16 +1724,17 @@ function Recorrentes() {
             if (!descricao.trim()) novos.descricao = T.validacao.obrigatorio;
             const v = validarValor(valor);
             if (v.erro) novos.valor = v.erro;
-            const d = Number(dia);
+            const d = !temDiaDoMes || ultimoDia ? 31 : Number(dia);
             if (!Number.isInteger(d) || d < 1 || d > 31) novos.dia = T.validacao.entre(1, 31);
-            if (!contaId) novos.conta = T.validacao.contaObrigatoria;
-            const categoriaValida = fin.categorias.some((c) => c.id === categoriaId && c.tipo === "despesa");
+            if (!contas.some((c) => c.id === contaId)) novos.conta = T.validacao.contaObrigatoria;
+            if ((!editando || !temDiaDoMes || inicio) && !dataValida(inicio)) novos.inicio = T.validacao.dataInvalida;
+            const categoriaValida = fin.categorias.some((c) => c.id === categoriaId && c.tipo === tipo);
             if (!categoriaValida && !novaCategoria.trim()) novos.categoria = T.financas.categoriaObrigatoria;
             setErros(novos);
             if (Object.keys(novos).length || v.valor == null) return;
-            const categoriaFinal = categoriaValida ? categoriaId : fin.obterOuCriarCategoria(novaCategoria, "despesa").id;
-            const hoje = new Date();
-            fin.criarRecorrente({
+            const categoriaFinal = categoriaValida ? categoriaId : fin.obterOuCriarCategoria(novaCategoria, tipo).id;
+            const dados = {
+              tipo,
               descricao: descricao.trim(),
               valor: v.valor,
               dia: d,
@@ -1561,25 +1742,46 @@ function Recorrentes() {
               mesAnual: frequencia === "anual" ? Number(mesAnual) : undefined,
               contaId,
               categoriaId: categoriaFinal,
-              ativa: true,
-              geradoAte: geradoAteInicial({ dia: d, frequencia, mesAnual: frequencia === "anual" ? Number(mesAnual) : undefined }, hoje),
-            });
+              inicio: inicio || undefined,
+              confirmacao: cartao ? "automatica" as const : confirmacao,
+            };
+            if (editando) fin.atualizarRecorrente(editando, dados);
+            else fin.criarRecorrente({ ...dados, ativa: true });
+            fin.gerarRecorrentes();
             setAberto(false);
           }}
         >
+          <Segmentado<"despesa" | "receita"> rotulo={T.financas.tipoConta} valor={tipo} aoMudar={(v) => {
+            setTipo(v);
+            setCategoriaId("");
+            setNovaCategoria("");
+            if (v === "receita" && cartao) setContaId(fin.contas.find((c) => !c.arquivada && c.tipo !== "cartao")?.id ?? "");
+          }} opcoes={[{ valor: "despesa", rotulo: T.financas.tipos.despesa }, { valor: "receita", rotulo: T.financas.tipos.receita }]} />
           <Campo id="r-desc" rotulo={T.financas.descricao} obrigatorio erro={erros.descricao}>
             <input id="r-desc" className="campo" value={descricao} maxLength={120} onChange={(e) => setDescricao(e.target.value)} />
           </Campo>
           <CampoDinheiro id="r-valor" rotulo={T.financas.valor} valor={valor} aoMudar={setValor} erro={erros.valor} obrigatorio moeda={moedaDaConta(fin.contas, contaId)} />
           <div className="formulario-linha fin-duas">
-            <Campo id="r-dia" rotulo={T.financas.dia} obrigatorio erro={erros.dia}>
+            <Campo id="r-inicio" rotulo={temDiaDoMes ? P.inicio : P.primeiraOcorrencia} obrigatorio={!editando || !temDiaDoMes} erro={erros.inicio}>
+              <input id="r-inicio" type="date" className="campo" value={inicio} onChange={(e) => setInicio(e.target.value)} />
+            </Campo>
+            <Campo id="r-frequencia" rotulo={T.financas.frequencia}>
+              <select id="r-frequencia" className="seletor" value={frequencia} onChange={(e) => setFrequencia(e.target.value as Recorrente["frequencia"])}>
+                {(Object.keys(P.frequencias) as Recorrente["frequencia"][]).map((f) => <option key={f} value={f}>{P.frequencias[f]}</option>)}
+              </select>
+            </Campo>
+          </div>
+          {temDiaDoMes && (
+            <label className="fin-fim-do-mes">
+              <input type="checkbox" checked={ultimoDia} onChange={(e) => setUltimoDia(e.target.checked)} />
+              {P.ultimoDia}
+            </label>
+          )}
+          {temDiaDoMes && !ultimoDia && (
+            <Campo id="r-dia" rotulo={P.diaFixo} obrigatorio erro={erros.dia}>
               <input id="r-dia" className="campo" inputMode="numeric" value={dia} onChange={(e) => setDia(e.target.value.replace(/\D/g, ""))} />
             </Campo>
-            <div className="campo-grupo">
-              <span className="campo-rotulo">{T.financas.frequencia}</span>
-              <Segmentado<"mensal" | "anual"> rotulo={T.financas.frequencia} valor={frequencia} aoMudar={setFrequencia} opcoes={[{ valor: "mensal", rotulo: T.financas.mensal }, { valor: "anual", rotulo: T.financas.anual }]} />
-            </div>
-          </div>
+          )}
           {frequencia === "anual" && (
             <Campo id="r-mes" rotulo={T.financas.mesAnual}>
               <select id="r-mes" className="seletor" value={mesAnual} onChange={(e) => setMesAnual(e.target.value)}>
@@ -1591,7 +1793,7 @@ function Recorrentes() {
             <Campo id="r-cat" rotulo={T.financas.categoria} obrigatorio erro={erros.categoria}>
               <SeletorDeCategoria
                 id="r-cat"
-                tipo="despesa"
+                tipo={tipo}
                 categoriaId={categoriaId}
                 novaCategoria={novaCategoria}
                 invalido={!!erros.categoria}
@@ -1600,13 +1802,22 @@ function Recorrentes() {
             </Campo>
             <Campo id="r-conta" rotulo={T.financas.conta} obrigatorio erro={erros.conta}>
               <select id="r-conta" className="seletor" value={contaId} onChange={(e) => setContaId(e.target.value)}>
-                {fin.contas.map((c) => <option key={c.id} value={c.id}>{c.nome}</option>)}
+                {contas.length === 0 && <option value="">{T.financas.escolha}</option>}
+                {contas.map((c) => <option key={c.id} value={c.id}>{c.nome}</option>)}
               </select>
             </Campo>
           </div>
+          {!cartao && (
+            <Campo id="r-confirmacao" rotulo={P.confirmarComo}>
+              <select id="r-confirmacao" className="seletor" value={confirmacao} onChange={(e) => setConfirmacao(e.target.value as "manual" | "automatica")}>
+                <option value="manual">{P.manual}</option>
+                <option value="automatica">{P.automatica}</option>
+              </select>
+            </Campo>
+          )}
           <div className="formulario-acoes">
             <Botao onClick={() => setAberto(false)}>{T.geral.cancelar}</Botao>
-            <Botao type="submit" variante="primario">{T.geral.criar}</Botao>
+            <Botao type="submit" variante="primario">{editando ? T.geral.salvar : T.geral.criar}</Botao>
           </div>
         </form>
       </Modal>
@@ -2318,14 +2529,19 @@ export default function Financas() {
   const parametros = useInterface((s) => s.parametros);
   const [aba, setAba] = useState<Aba>((parametros.aba as Aba) || "visao");
   const [mes, setMes] = useState(hojeISO().slice(0, 7));
-  const [modo, setModo] = useState<Modo>("competencia");
-  const [nova, setNova] = useState(false);
+  const [modoMovimento, setModoMovimento] = useState<Modo>("caixa");
+  const [modoAnalise, setModoAnalise] = useState<Modo>("competencia");
+  const [nova, setNova] = useState<"transacao" | "previsao" | null>(null);
+  const [mesFatura, setMesFatura] = useState<string>();
   const [importar, setImportar] = useState(false);
-  const [contaAntes, setContaAntes] = useState<"transacao" | "importar" | "conta" | null>(null);
+  const [contaAntes, setContaAntes] = useState<"transacao" | "previsao" | "importar" | "conta" | null>(null);
   const fin = useFinancas();
   const temConta = fin.contas.some((c) => !c.arquivada);
 
-  const novaTransacao = () => (useFinancas.getState().contas.some((c) => !c.arquivada) ? setNova(true) : setContaAntes("transacao"));
+  const abrirTransacao = (situacao: "transacao" | "previsao") => (
+    useFinancas.getState().contas.some((c) => !c.arquivada) ? setNova(situacao) : setContaAntes(situacao)
+  );
+  const novaTransacao = () => abrirTransacao("transacao");
   const importarExtrato = () => (useFinancas.getState().contas.some((c) => !c.arquivada) ? setImportar(true) : setContaAntes("importar"));
 
   useEffect(() => {
@@ -2340,7 +2556,10 @@ export default function Financas() {
     return () => window.removeEventListener(EVENTO_NOVO, aoNovo);
   }, []);
 
-  const mostraMes = ["visao", "transacoes", "orcamento", "relatorios", "compras"].includes(aba);
+  const analise = aba === "orcamento" || aba === "relatorios";
+  const modo = aba === "compras" ? "competencia" : analise ? modoAnalise : modoMovimento;
+  const mostraRegime = analise || aba === "visao" || aba === "transacoes";
+  const mostraMes = mostraRegime || aba === "compras" || aba === "previsao";
   const totalMes = somar(gastosDoMes(fin, mes, modo), (t) => valorEmReais(t, fin, parteDoUsuario(t, fin.divisoes)));
 
   return (
@@ -2350,14 +2569,12 @@ export default function Financas() {
         subtitulo={T.financas.subtitulo}
         acoes={
           <>
-            {mostraMes && (
-              <>
+            {mostraRegime && (
                 <span className="fin-regime" title={T.financas.competenciaDica}>
-                  <Segmentado<Modo> rotulo={T.financas.competencia} valor={modo} aoMudar={setModo} opcoes={[{ valor: "competencia", rotulo: T.financas.competencia }, { valor: "caixa", rotulo: T.financas.caixa }]} />
+                  <Segmentado<Modo> rotulo={T.financas.competencia} valor={modo} aoMudar={analise ? setModoAnalise : setModoMovimento} opcoes={[{ valor: "competencia", rotulo: T.financas.competencia }, { valor: "caixa", rotulo: T.financas.caixa }]} />
                 </span>
-                <SeletorMes mes={mes} aoMudar={setMes} />
-              </>
             )}
+            {mostraMes && <SeletorMes mes={mes} aoMudar={setMes} />}
             {!temConta && <Botao className="fin-botao-alto" icone={<Landmark size={13} />} onClick={() => setContaAntes("conta")}>{T.financas.criarConta}</Botao>}
             <Botao variante="primario" className="fin-botao-alto" icone={<Plus size={13} />} onClick={novaTransacao}>{T.financas.novaTransacao}</Botao>
           </>
@@ -2369,20 +2586,21 @@ export default function Financas() {
             <span className="fin-abas-rotulo">{g.nome}</span>
             <div className="fin-abas-botoes">
               {g.abas.map((a) => (
-                <button key={a} type="button" className="fin-aba" aria-current={aba === a ? "page" : undefined} onClick={() => setAba(a)}>
+                <button key={a} type="button" className="fin-aba" aria-current={aba === a ? "page" : undefined} onClick={() => { if (aba !== a) setMesFatura(undefined); setAba(a); }}>
                   {T.financas.abas[a]}
                 </button>
               ))}
             </div>
           </div>
         ))}
-        {mostraMes && <span className="fin-abas-resumo numero privado">{T.financas.gastoNoMes(formatarDinheiro(totalMes))}</span>}
+        {mostraMes && aba !== "previsao" && <span className="fin-abas-resumo numero privado">{T.financas.gastoNoMes(formatarDinheiro(totalMes))}</span>}
       </nav>
       <PrimeirosPassos aoCriarConta={() => setContaAntes("conta")} aoLancar={novaTransacao} />
-      {aba === "visao" && <VisaoGeral modo={modo} mes={mes} />}
-      {aba === "transacoes" && <Transacoes mes={mes} buscaInicial={parametros.busca} aoImportar={importarExtrato} />}
+      {aba === "visao" && <VisaoGeral modo={modo} mes={mes} aoAbrirPrevisao={() => setAba("previsao")} />}
+      {aba === "previsao" && <Previsao mes={mes} aoPlanejar={() => abrirTransacao("previsao")} aoAbrirRecorrentes={() => setAba("recorrentes")} aoAbrirFatura={(m) => { setMesFatura(m); setAba("cartoes"); }} />}
+      {aba === "transacoes" && <Transacoes mes={mes} modo={modo} buscaInicial={parametros.busca} aoImportar={importarExtrato} />}
       {aba === "contas" && <Contas />}
-      {aba === "cartoes" && <Cartoes />}
+      {aba === "cartoes" && <Cartoes mesInicial={mesFatura} />}
       {aba === "orcamento" && (
         <>
           <Orcamento mes={mes} modo={modo} />
@@ -2394,14 +2612,14 @@ export default function Financas() {
       {aba === "divisao" && <Divisao />}
       {aba === "compras" && <Compras mes={mes} />}
       {aba === "relatorios" && <Relatorios mes={mes} modo={modo} />}
-      <FormTransacao aberto={nova} aoFechar={() => setNova(false)} />
+      <FormTransacao aberto={!!nova} planejar={nova === "previsao"} mes={mes} aoFechar={() => setNova(null)} />
       <Importar aberto={importar} aoFechar={() => setImportar(false)} />
       <FormConta
         aberto={contaAntes !== null}
-        aviso={contaAntes === "transacao" ? T.financas.contaAntesTransacao : contaAntes === "importar" ? T.financas.contaAntesImportar : undefined}
+        aviso={contaAntes === "transacao" || contaAntes === "previsao" ? T.financas.contaAntesTransacao : contaAntes === "importar" ? T.financas.contaAntesImportar : undefined}
         aoFechar={() => setContaAntes(null)}
         aoCriar={() => {
-          if (contaAntes === "transacao") setNova(true);
+          if (contaAntes === "transacao" || contaAntes === "previsao") setNova(contaAntes);
           if (contaAntes === "importar") setImportar(true);
         }}
       />

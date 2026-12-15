@@ -1,6 +1,6 @@
 import { create } from "zustand";
 import { persist } from "zustand/middleware";
-import { addMonths, setDate, getDaysInMonth } from "date-fns";
+import { addDays, addMonths, differenceInCalendarDays, endOfMonth, getDaysInMonth, setDate, startOfMonth } from "date-fns";
 import { armazenamento, chave } from "../ponte/armazenamento";
 import type {
   Acerto,
@@ -20,7 +20,7 @@ import { gerarId, normalizarTexto } from "../utilitarios/basicos";
 import { deISO, hojeISO, paraISO } from "../utilitarios/datas";
 import { T } from "../textos/textos";
 import { exigir, validarTransacao } from "../utilitarios/validacoes";
-import { COTACOES_PADRAO, emReais, moedaValida, type Cotacoes } from "../utilitarios/dinheiro";
+import { COTACOES_PADRAO, converter, emReais, moedaValida, type Cotacoes } from "../utilitarios/dinheiro";
 import type { Moeda } from "../tipos";
 
 export const EU = "eu";
@@ -71,6 +71,9 @@ interface EstadoFinancas extends DadosFinancas {
   excluirCategoria: (id: string, destinoId: string) => void;
   lancar: (dados: NovaTransacao) => Transacao[];
   atualizarTransacao: (id: string, parcial: Partial<Transacao>) => void;
+  confirmarTransacao: (id: string, data: string) => void;
+  confirmarRecorrencia: (id: string, vencimento: string, data: string) => void;
+  pagarFatura: (cartaoId: string, vencimento: string, contaId: string, valor: number, data: string) => void;
   excluirTransacao: (id: string) => Transacao[];
   restaurarTransacoes: (itens: Transacao[]) => void;
   ajustarSaldo: (contaId: string, saldoReal: number) => void;
@@ -187,6 +190,7 @@ export const useFinancas = create<EstadoFinancas>()(
           criadaEm,
           valor: base + (i === 0 ? resto : 0),
           data: i === 0 ? dados.data : datasDeParcela(dados.data, i),
+          vencimento: dados.vencimento && datasDeParcela(dados.vencimento, i),
           grupoParcelasId: grupo,
           parcela: grupo ? { numero: i + 1, total } : undefined,
         }));
@@ -199,6 +203,39 @@ export const useFinancas = create<EstadoFinancas>()(
         validarTransacao(nova, s.contas, s.categorias);
         return nova;
       }) })),
+      confirmarTransacao: (id, data) => {
+        const s = get();
+        const t = s.transacoes.find((item) => item.id === id);
+        exigir(t && transacaoPendente(t, hojeISO()), T.financas.previsao.jaConfirmado);
+        exigir(data <= hojeISO(), T.financas.previsao.dataFutura);
+        s.atualizarTransacao(id, { prevista: false, liquidadaEm: data, vencimento: t.vencimento ?? t.data });
+      },
+      confirmarRecorrencia: (id, vencimento, data) => {
+        const s = get();
+        const r = s.recorrentes.find((regra) => regra.id === id && regra.ativa);
+        exigir(data <= hojeISO(), T.financas.previsao.dataFutura);
+        exigir(r && vencimentosDaRecorrencia(r, vencimento, hojeISO()).includes(vencimento), T.financas.previsao.jaConfirmado);
+        exigir(!s.transacoes.some((t) => t.recorrenteId === id && (t.vencimento ?? t.data) === vencimento), T.financas.previsao.jaConfirmado);
+        s.lancar({ ...lancamentoRecorrente(r, vencimento), prevista: false, liquidadaEm: data });
+      },
+      pagarFatura: (cartaoId, vencimento, contaId, valor, data) => {
+        const s = get();
+        const cartao = s.contas.find((c) => c.id === cartaoId && c.tipo === "cartao" && !c.arquivada);
+        const conta = s.contas.find((c) => c.id === contaId && c.tipo !== "cartao" && !c.arquivada);
+        exigir(cartao && conta, T.validacao.contaObrigatoria);
+        exigir(data <= hojeISO(), T.financas.previsao.dataFutura);
+        const fatura = faturasDoCartao(s.transacoes, cartao, hojeISO()).get(vencimento);
+        exigir(fatura && valor <= fatura.total - fatura.pago, T.financas.previsao.valorDaFatura);
+        const moedaCartao = moedaDaConta(s.contas, cartao.id);
+        const moedaConta = moedaDaConta(s.contas, conta.id);
+        const debito = converter(valor, moedaCartao, moedaConta, cotacoesDe(s));
+        exigir(debito > 0, T.financas.moedas.semCotacao);
+        s.lancar({
+          tipo: "transferencia", valor: debito, valorDestino: moedaCartao === moedaConta ? undefined : valor,
+          descricao: T.financas.pagamentoFatura(cartao.nome), contaId, contaDestinoId: cartaoId,
+          data, faturaVencimento: vencimento,
+        });
+      },
       excluirTransacao: (id) => {
         const alvo = get().transacoes.find((t) => t.id === id);
         if (!alvo) return [];
@@ -256,26 +293,21 @@ export const useFinancas = create<EstadoFinancas>()(
         const s = get();
         const novas: Transacao[] = [];
         const atualizadas = s.recorrentes.map((r) => {
-          if (!r.ativa || !s.contas.some((c) => c.id === r.contaId)) return r;
-          const vencimentos = vencimentosAte(r, hoje);
+          if (!r.ativa || !s.contas.some((c) => c.id === r.contaId && !c.arquivada)) return r;
+          const vencimentos = vencimentosDaRecorrencia(r, hoje, hoje);
           if (vencimentos.length === 0) return r;
           for (const data of vencimentos) {
+            if (s.transacoes.some((t) => t.recorrenteId === r.id && (t.vencimento ?? t.data) === data)) continue;
             novas.push({
+              ...lancamentoRecorrente(r, data),
               id: gerarId(),
-              tipo: "despesa",
-              valor: r.valor,
-              descricao: r.descricao,
-              categoriaId: r.categoriaId,
-              contaId: r.contaId,
-              data,
-              recorrenteId: r.id,
               criadaEm: new Date().toISOString(),
             });
             gerados++;
           }
           return { ...r, geradoAte: vencimentos[vencimentos.length - 1] };
         });
-        if (gerados > 0) set({ recorrentes: atualizadas, transacoes: [...s.transacoes, ...novas] });
+        if (atualizadas.some((r, i) => r !== s.recorrentes[i])) set({ recorrentes: atualizadas, transacoes: [...s.transacoes, ...novas] });
         return gerados;
       },
       ignorarAssinatura: (c) => set((s) => ({ assinaturasIgnoradas: [...s.assinaturasIgnoradas, c] })),
@@ -377,21 +409,38 @@ export const useFinancas = create<EstadoFinancas>()(
         return get().regras.find((r) => r.contem && alvo.includes(normalizarTexto(r.contem)))?.categoriaId;
       },
       importar: (itens) => {
-        itens.forEach((item) => validarTransacao(item, get().contas, get().categorias));
-        const existentes = new Set(get().transacoes.map((t) => `${t.data}|${t.valor}|${normalizarTexto(t.descricao)}`));
+        const s = get();
+        const hoje = hojeISO();
+        itens.forEach((item) => validarTransacao(item, s.contas, s.categorias));
+        const chaveDoLancamento = (t: Omit<Transacao, "id" | "criadaEm">, data: string) =>
+          JSON.stringify([t.contaId, t.contaDestinoId, t.tipo, data, t.valor, normalizarTexto(t.descricao)]);
+        const existentes = new Set<string>();
+        const pendentes = new Map<string, Transacao[]>();
+        for (const t of s.transacoes) {
+          if (transacaoPendente(t, hoje)) {
+            const k = chaveDoLancamento(t, t.vencimento ?? t.data);
+            const grupo = pendentes.get(k) ?? [];
+            grupo.push(t);
+            pendentes.set(k, grupo);
+          } else existentes.add(chaveDoLancamento(t, t.liquidadaEm ?? t.data));
+        }
         const novas: Transacao[] = [];
+        const confirmadas = new Map<string, Transacao>();
         let duplicados = 0;
         for (const item of itens) {
-          const k = `${item.data}|${item.valor}|${normalizarTexto(item.descricao)}`;
+          const k = chaveDoLancamento(item, item.data);
           if (existentes.has(k)) {
             duplicados++;
             continue;
           }
           existentes.add(k);
-          novas.push({ ...item, categoriaId: item.categoriaId ?? get().categorizar(item.descricao), id: gerarId(), criadaEm: new Date().toISOString() });
+          const pendente = item.data <= hoje ? pendentes.get(k)?.shift() : undefined;
+          if (pendente) {
+            confirmadas.set(pendente.id, { ...pendente, prevista: false, liquidadaEm: item.data, vencimento: pendente.vencimento ?? pendente.data });
+          } else novas.push({ ...item, categoriaId: item.categoriaId ?? s.categorizar(item.descricao), id: gerarId(), criadaEm: new Date().toISOString() });
         }
-        set((s) => ({ transacoes: [...s.transacoes, ...novas] }));
-        return { importados: novas.length, duplicados };
+        set({ transacoes: [...s.transacoes.map((t) => confirmadas.get(t.id) ?? t), ...novas] });
+        return { importados: novas.length + confirmadas.size, duplicados };
       },
       substituir: (dados) => set(dados),
     }),
@@ -410,7 +459,13 @@ export function geradoAteInicial(r: Pick<Recorrente, "dia" | "frequencia" | "mes
   return paraISO(vencimento) <= paraISO(hoje) ? paraISO(vencimento) : undefined;
 }
 
-export function ultimoVencimentoAte(r: Pick<Recorrente, "dia" | "frequencia" | "mesAnual">, hoje: Date): string {
+export function ultimoVencimentoAte(r: Recorrente, hoje: Date): string {
+  if (r.frequencia === "semanal" || r.frequencia === "quinzenal") {
+    const inicio = deISO(r.inicio ?? r.geradoAte ?? paraISO(hoje));
+    const periodo = r.frequencia === "semanal" ? 7 : 14;
+    const dias = differenceInCalendarDays(hoje, inicio);
+    return paraISO(addDays(inicio, Math.floor(dias / periodo) * periodo));
+  }
   const desteCiclo = geradoAteInicial(r, hoje);
   if (desteCiclo) return desteCiclo;
   const anterior = r.frequencia === "anual" && r.mesAnual ? vencimentoAnual(hoje.getFullYear() - 1, r.mesAnual, r.dia) : (() => {
@@ -420,40 +475,45 @@ export function ultimoVencimentoAte(r: Pick<Recorrente, "dia" | "frequencia" | "
   return paraISO(anterior);
 }
 
-function proximoVencimento(r: Recorrente, geradoAte: string): Date {
-  if (r.frequencia !== "anual") return addMonths(deISO(geradoAte), 1);
-  if (!r.mesAnual) return addMonths(deISO(geradoAte), 12);
-  const ultimo = deISO(geradoAte);
-  const desteAno = vencimentoAnual(ultimo.getFullYear(), r.mesAnual, r.dia);
-  return desteAno > ultimo ? desteAno : vencimentoAnual(ultimo.getFullYear() + 1, r.mesAnual, r.dia);
-}
-
-function vencimentosAte(r: Recorrente, hoje: string): string[] {
+export function vencimentosDaRecorrencia(r: Recorrente, ate: string, hoje: string, de?: string): string[] {
   const resultado: string[] = [];
-  const fim = deISO(hoje);
-  let cursor = r.geradoAte ? proximoVencimento(r, r.geradoAte) : deISO(hoje);
-  if (!r.geradoAte) {
-    const dia = Math.min(r.dia, getDaysInMonth(cursor));
-    cursor = setDate(cursor, dia);
-    if (r.frequencia === "anual" && r.mesAnual) cursor = vencimentoAnual(cursor.getFullYear(), r.mesAnual, r.dia);
-    if (cursor > fim) return [];
+  const depoisDe = r.geradoAte ? paraISO(addDays(deISO(r.geradoAte), 1)) : "";
+  const inicio = [r.inicio, depoisDe, de].filter(Boolean).sort().at(-1) || `${hoje.slice(0, 7)}-01`;
+  if (r.frequencia === "semanal" || r.frequencia === "quinzenal") {
+    const base = deISO(r.inicio ?? r.geradoAte ?? hoje);
+    const periodo = r.frequencia === "semanal" ? 7 : 14;
+    const dias = Math.max(0, differenceInCalendarDays(deISO(inicio), base));
+    for (let dia = addDays(base, Math.ceil(dias / periodo) * periodo); paraISO(dia) <= ate; dia = addDays(dia, periodo)) {
+      resultado.push(paraISO(dia));
+    }
+    return resultado;
   }
-  let protecao = 0;
-  while (cursor <= fim && protecao < 36) {
-    const dia = Math.min(r.dia, getDaysInMonth(cursor));
-    resultado.push(paraISO(setDate(cursor, dia)));
-    cursor = addMonths(cursor, r.frequencia === "anual" ? 12 : 1);
-    protecao++;
+  const mesAnual = r.mesAnual ?? deISO(r.geradoAte ?? r.inicio ?? inicio).getMonth() + 1;
+  for (let mes = startOfMonth(deISO(inicio)); paraISO(mes) <= ate; mes = addMonths(mes, 1)) {
+    if (r.frequencia === "anual" && mes.getMonth() + 1 !== mesAnual) continue;
+    const data = paraISO(setDate(mes, Math.min(r.dia, getDaysInMonth(mes))));
+    if (data >= inicio && data <= ate) resultado.push(data);
   }
   return resultado;
 }
 
-export function saldoDaConta(s: Pick<DadosFinancas, "contas" | "transacoes">, contaId: string, ate?: string): number {
+function lancamentoRecorrente(r: Recorrente, data: string): Omit<Transacao, "id" | "criadaEm"> {
+  return {
+    tipo: r.tipo ?? "despesa", valor: r.valor, descricao: r.descricao, categoriaId: r.categoriaId,
+    contaId: r.contaId, data, vencimento: data, recorrenteId: r.id, prevista: r.confirmacao === "manual",
+  };
+}
+
+export function transacaoPendente(t: Transacao, hoje: string): boolean {
+  return Boolean(t.prevista || (t.liquidadaEm ?? t.data) > hoje);
+}
+
+export function saldoDaConta(s: Pick<DadosFinancas, "contas" | "transacoes">, contaId: string, ate = hojeISO()): number {
   const conta = s.contas.find((c) => c.id === contaId);
   if (!conta) return 0;
   let saldo = conta.saldoInicial;
   for (const t of s.transacoes) {
-    if (ate && t.data > ate) continue;
+    if (transacaoPendente(t, ate)) continue;
     if (t.contaId === contaId) {
       if (t.tipo === "receita") saldo += t.valor;
       else saldo -= t.valor;
@@ -461,6 +521,15 @@ export function saldoDaConta(s: Pick<DadosFinancas, "contas" | "transacoes">, co
     if (t.tipo === "transferencia" && t.contaDestinoId === contaId) saldo += t.valorDestino ?? t.valor;
   }
   return saldo;
+}
+
+export function limiteUsadoDoCartao(s: Pick<DadosFinancas, "contas" | "transacoes">, cartaoId: string, hoje: string): number {
+  const despesas = s.transacoes.filter((t) => t.tipo === "despesa" && t.contaId === cartaoId && t.grupoParcelasId);
+  const comprasFeitas = new Set(despesas.filter((t) => !transacaoPendente(t, hoje)).map((t) => t.grupoParcelasId));
+  const parcelasFuturas = despesas.reduce((total, t) => {
+    return total + (!t.prevista && t.data > hoje && comprasFeitas.has(t.grupoParcelasId) ? t.valor : 0);
+  }, 0);
+  return Math.max(0, parcelasFuturas - saldoDaConta(s, cartaoId, hoje));
 }
 
 export function moedaDaConta(contas: Pick<Conta, "id" | "moeda">[], contaId: string | undefined): Moeda {
@@ -475,6 +544,11 @@ export function cotacoesDe(s: { cotacoes?: Cotacoes }): Cotacoes {
 /** Valor do lançamento em centavos de real, pela cotação guardada. */
 export function valorEmReais(t: Pick<Transacao, "valor" | "contaId">, s: { contas: Conta[]; cotacoes?: Cotacoes }, valor = t.valor): number {
   return emReais(valor, moedaDaConta(s.contas, t.contaId), cotacoesDe(s));
+}
+
+export function receitaEmReais(t: Transacao, s: Pick<DadosFinancas, "contas" | "cotacoes">): number {
+  if (t.tipo !== "transferencia") return valorEmReais(t, s);
+  return valorEmReais({ contaId: t.contaDestinoId ?? t.contaId, valor: t.valorDestino ?? t.valor }, s);
 }
 
 export function saldoDaContaEmReais(s: Pick<DadosFinancas, "contas" | "transacoes"> & { cotacoes?: Cotacoes }, contaId: string, ate?: string): number {
@@ -494,11 +568,131 @@ export function parteDoUsuario(t: Transacao, divisoes: Divisao[]): number {
 
 export function dataDeCaixa(t: Transacao, contas: Conta[]): string {
   const conta = contas.find((c) => c.id === t.contaId);
-  if (!conta || conta.tipo !== "cartao" || !conta.fechamentoDia || !conta.vencimentoDia) return t.data;
-  const compra = deISO(t.data);
-  let mes = compra.getDate() > conta.fechamentoDia ? addMonths(compra, 1) : compra;
-  if (conta.vencimentoDia <= conta.fechamentoDia) mes = addMonths(mes, 1);
-  return paraISO(setDate(mes, Math.min(conta.vencimentoDia, getDaysInMonth(mes))));
+  if (conta?.tipo !== "cartao") return t.liquidadaEm ?? t.data;
+  const compra = deISO(t.liquidadaEm ?? t.data);
+  const fechamento = conta.fechamentoDia ?? 3;
+  const vencimento = conta.vencimentoDia ?? 10;
+  const fechou = compra.getDate() > fechamento;
+  const mes = addMonths(startOfMonth(compra), Number(fechou) + Number(vencimento <= fechamento));
+  return paraISO(setDate(mes, Math.min(vencimento, getDaysInMonth(mes))));
+}
+
+export function dataNoRegime(t: Transacao, modo: "competencia" | "caixa", hoje = hojeISO()): string {
+  if (modo === "competencia") return t.data;
+  return transacaoPendente(t, hoje) ? t.vencimento ?? t.data : t.liquidadaEm ?? t.data;
+}
+
+export function tipoNoCaixa(t: Transacao, contas: Conta[]): "receita" | "despesa" | "transferencia" | undefined {
+  const origemCartao = contas.some((c) => c.id === t.contaId && c.tipo === "cartao");
+  if (t.tipo !== "transferencia") return origemCartao ? undefined : t.tipo;
+  const destinoCartao = contas.some((c) => c.id === t.contaDestinoId && c.tipo === "cartao");
+  if (origemCartao && destinoCartao) return undefined;
+  if (origemCartao) return "receita";
+  if (destinoCartao) return "despesa";
+  return "transferencia";
+}
+
+interface Fatura {
+  compras: Transacao[];
+  total: number;
+  pago: number;
+}
+
+export function faturasDoCartao(transacoes: Transacao[], cartao: Conta, hoje: string, preverAte?: string): Map<string, Fatura> {
+  const faturas = new Map<string, Fatura>();
+  for (const t of transacoes) {
+    if (t.contaId !== cartao.id || t.tipo !== "despesa" || t.ajuste || t.prevista) continue;
+    const data = dataDeCaixa(t, [cartao]);
+    const fatura = faturas.get(data) ?? { compras: [], total: 0, pago: 0 };
+    fatura.compras.push(t);
+    fatura.total += t.valor;
+    faturas.set(data, fatura);
+  }
+  let credito = Math.max(0, cartao.saldoInicial);
+  for (const t of transacoes) {
+    const pendente = transacaoPendente(t, hoje);
+    if (pendente && (!preverAte || (t.vencimento ?? t.data) > preverAte)) continue;
+    if (t.tipo === "transferencia" && t.contaDestinoId === cartao.id) {
+      const valor = t.valorDestino ?? t.valor;
+      const fatura = t.faturaVencimento && faturas.get(t.faturaVencimento);
+      const aplicado = fatura ? Math.min(valor, fatura.total - fatura.pago) : 0;
+      if (fatura) fatura.pago += aplicado;
+      credito += valor - aplicado;
+    } else if (t.tipo === "receita" && t.contaId === cartao.id && !t.ajuste) credito += t.valor;
+  }
+  for (const data of [...faturas.keys()].sort()) {
+    const fatura = faturas.get(data)!;
+    const aplicado = Math.min(credito, fatura.total - fatura.pago);
+    fatura.pago += aplicado;
+    credito -= aplicado;
+  }
+  return faturas;
+}
+
+type MovimentoPrevisto = {
+  id: string;
+  data: string;
+  descricao: string;
+  contaId: string;
+  tipo: "receita" | "despesa" | "transferencia";
+  valor: number;
+  impacto: number;
+} & ({ transacao: Transacao } | { recorrenteId: string } | { fatura: true; temComprasRegistradas: boolean });
+
+export function previsaoDoMes(s: DadosFinancas, mes: string, hoje: string) {
+  const inicio = `${mes}-01`;
+  const fim = paraISO(endOfMonth(deISO(inicio)));
+  const contas = s.contas.filter((c) => !c.arquivada);
+  const caixa = new Set(contas.filter((c) => c.tipo !== "cartao").map((c) => c.id));
+  const saldoBase = [...caixa].reduce((saldo, id) => saldo + saldoDaContaEmReais(s, id, hoje < fim ? hoje : fim), 0);
+  const movimentos: MovimentoPrevisto[] = [];
+  if (fim < hoje) return { movimentos, entradas: 0, saidas: 0, saldoProjetado: saldoBase };
+
+  const transacoes = [...s.transacoes];
+  const ocorrencias = new Set(transacoes.filter((t) => t.recorrenteId).map((t) => `${t.recorrenteId}|${t.vencimento ?? t.data}`));
+  const origemRecorrente = new Map<string, string>();
+  for (const r of s.recorrentes) {
+    if (!r.ativa || !contas.some((c) => c.id === r.contaId)) continue;
+    for (const data of vencimentosDaRecorrencia(r, fim, hoje)) {
+      const id = `${r.id}|${data}`;
+      if (ocorrencias.has(id)) continue;
+      transacoes.push({ ...lancamentoRecorrente(r, data), prevista: caixa.has(r.contaId), id, criadaEm: "" });
+      origemRecorrente.set(id, r.id);
+    }
+  }
+  for (const t of transacoes) {
+    const data = t.vencimento ?? t.data;
+    if (data > fim || !transacaoPendente(t, hoje)) continue;
+    const saida = caixa.has(t.contaId) && t.tipo !== "receita" ? valorEmReais(t, s) : 0;
+    const recebe = t.tipo === "transferencia" ? t.contaDestinoId : t.tipo === "receita" ? t.contaId : undefined;
+    if (!caixa.has(t.contaId) && (!recebe || !caixa.has(recebe))) continue;
+    const entrada = recebe && caixa.has(recebe) ? valorEmReais({ contaId: recebe, valor: t.valorDestino ?? t.valor }, s) : 0;
+    const tipo = tipoNoCaixa(t, s.contas) ?? "transferencia";
+    const recorrenteId = origemRecorrente.get(t.id);
+    movimentos.push({
+      id: t.id, contaId: t.contaId, data, descricao: t.descricao, valor: t.valor, tipo, impacto: entrada - saida,
+      ...(recorrenteId ? { recorrenteId } : { transacao: t }),
+    });
+  }
+  for (const cartao of contas.filter((c) => c.tipo === "cartao")) {
+    for (const [data, fatura] of faturasDoCartao(transacoes, cartao, hoje, fim)) {
+      const valor = fatura.total - fatura.pago;
+      if (data > fim || !valor) continue;
+      movimentos.push({
+        id: `${cartao.id}|${data}`, contaId: cartao.id, data, descricao: T.financas.pagamentoFatura(cartao.nome),
+        valor, tipo: "despesa", impacto: -valorEmReais({ contaId: cartao.id, valor }, s), fatura: true,
+        temComprasRegistradas: fatura.compras.some((compra) => !origemRecorrente.has(compra.id)),
+      });
+    }
+  }
+  const saldoProjetado = movimentos.reduce((saldo, m) => saldo + m.impacto, saldoBase);
+  const noMes = movimentos.filter((m) => m.data >= inicio || hoje >= inicio).sort((a, b) => a.data.localeCompare(b.data) || b.impacto - a.impacto);
+  return {
+    movimentos: noMes,
+    entradas: noMes.reduce((total, m) => total + Math.max(0, m.impacto), 0),
+    saidas: noMes.reduce((total, m) => total + Math.max(0, -m.impacto), 0),
+    saldoProjetado,
+  };
 }
 
 export function gastosDoMes(
@@ -506,15 +700,21 @@ export function gastosDoMes(
   mes: string,
   modo: "competencia" | "caixa" = "competencia",
 ): Transacao[] {
+  const hoje = hojeISO();
   return s.transacoes.filter((t) => {
-    if (t.tipo !== "despesa" || t.ajuste) return false;
-    const data = modo === "caixa" ? dataDeCaixa(t, s.contas) : t.data;
-    return data.startsWith(mes);
+    if (t.ajuste || transacaoPendente(t, hoje)) return false;
+    const tipo = modo === "caixa" ? tipoNoCaixa(t, s.contas) : t.tipo;
+    return tipo === "despesa" && dataNoRegime(t, modo, hoje).startsWith(mes);
   });
 }
 
-export function receitasDoMes(s: Pick<DadosFinancas, "transacoes">, mes: string): Transacao[] {
-  return s.transacoes.filter((t) => t.tipo === "receita" && !t.ajuste && t.data.startsWith(mes));
+export function receitasDoMes(s: Pick<DadosFinancas, "transacoes" | "contas">, mes: string, modo: "competencia" | "caixa" = "competencia"): Transacao[] {
+  const hoje = hojeISO();
+  return s.transacoes.filter((t) => {
+    if (t.ajuste || transacaoPendente(t, hoje)) return false;
+    const tipo = modo === "caixa" ? tipoNoCaixa(t, s.contas) : t.tipo;
+    return tipo === "receita" && dataNoRegime(t, modo, hoje).startsWith(mes);
+  });
 }
 
 export function gastoPorCategoria(s: Pick<DadosFinancas, "transacoes" | "contas" | "divisoes"> & { cotacoes?: Cotacoes }, mes: string, modo: "competencia" | "caixa" = "competencia") {

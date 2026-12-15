@@ -27,6 +27,7 @@ import { ehRotaDeAgente, receberEventoDeAgente, estadoDosAgentes, instalarAgente
 import { listarArquivos, receberArquivo, enviarConteudo, excluirArquivo, excluirArquivosDaMateria, baixarArquivo, abrirArquivoNoPrograma, exportarParaDownloads } from "./arquivos.ts";
 import { tipoDoComputador, estadoDoSistema, listarRedes, listarBluetooth, lerComputador, conectarRede, esquecerRede, desconectarRede, definirBrilho, definirRadio, abrirConfiguracoesDoSistema } from "./sistema.ts";
 import { instalarSincroniaTempoReal, notificarDadosUsuarioAlterados } from "./sincroniaTempoReal.ts";
+import { lerMudancasDadosUsuario, validarResumosDados, resumosDosItensDados } from "../src/servicos/dadosUsuario.ts";
 import { configuracaoSalva, executarAderencias, enviarAderencia, navegadorDeAderenciasDisponivel, salvarConfiguracaoAderencias, testarAderencia } from "./aderencias.ts";
 import { aplicarRascunhoAderencias, type RascunhoAderencias } from "../src/modulos/escritorio/edicaoAderencias.ts";
 import { comUsuarioLocal } from "./escopoUsuario.ts";
@@ -536,6 +537,10 @@ export async function rotas(req: Parameters<Connect.NextHandleFunction>[0], res:
       const token = tokenDaRequisicao(req);
       const usuario = token ? await validarSessao(token) : null;
       if (!usuario) return responder(res, 401, { erro: "nao_autenticado" });
+      if (req.method === "POST" && url.searchParams.get("acao") === "sincronizar") {
+        const corpo = await lerCorpo(req);
+        return responder(res, 200, await lerMudancasDadosUsuario(usuario.id, validarResumosDados(corpo.resumos)));
+      }
       if (req.method === "GET") {
         if (url.searchParams.get("acao") === "historico") {
           const limite = Number(url.searchParams.get("limite") ?? "30");
@@ -572,9 +577,10 @@ export async function rotas(req: Parameters<Connect.NextHandleFunction>[0], res:
       if (req.method === "POST") {
         const corpo = await lerCorpo(req);
         const versao = typeof corpo.versao === "string" ? corpo.versao : null;
-        const novaVersao = await gravarDadosUsuario(usuario.id, validarItensDadosUsuario(corpo.itens), versao, clienteDaRequisicao(req));
+        const itens = validarItensDadosUsuario(corpo.itens);
+        const novaVersao = await gravarDadosUsuario(usuario.id, itens, versao, clienteDaRequisicao(req));
         notificarDadosUsuarioAlterados(usuario.id, novaVersao);
-        return responder(res, 200, { ok: true, versao: novaVersao });
+        return responder(res, 200, { ok: true, versao: novaVersao, resumos: resumosDosItensDados(itens) });
       }
       return responder(res, 405, { erro: "metodo_nao_permitido" });
     } catch (e) {

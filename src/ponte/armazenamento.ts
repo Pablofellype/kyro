@@ -134,6 +134,11 @@ let temporizadorReconexaoWebsocket = 0;
 let atrasoReconexaoWebsocket = 15_000;
 let sincroniaTempoRealAtiva = false;
 const snapshotRemoto = new Map<string, string>();
+let resumosRemotos: Record<string, string> | null = null;
+let leituraEmAndamento: Promise<void> | null = null;
+let leituraPendente = false;
+let ultimaLeitura = 0;
+let geracaoRemota = 0;
 const CHAVE_FILA_SINCRONIA = "niko:sincronia-pendente:";
 const filaPersistidaNestaJanela = new Map<string, string | null>();
 export type EstadoSincronia = "local" | "conectado" | "sincronizando" | "pendente" | "offline" | "conflito";
@@ -312,6 +317,8 @@ async function jsonDaResposta(resposta: { json?: () => Promise<unknown> }): Prom
 }
 
 function reconciliarConflito(itens: Record<string, string | null>, resposta: unknown) {
+  geracaoRemota++;
+  if (resumosRemotos) resumosRemotos = {};
   const dados = validarDadosRecebidos(resposta);
   const protegidas = new Set([...Object.keys(itens), ...pendentes.keys()]);
   const conflitos: string[] = [];
@@ -345,13 +352,49 @@ function reconciliarConflito(itens: Record<string, string | null>, resposta: unk
   }
 }
 
-async function recarregarDaPonte() {
+function recarregarDaPonte(forcar = false): Promise<void> {
+  if (leituraEmAndamento) {
+    if (forcar) {
+      leituraPendente = true;
+      // Quem exige uma atualização (por exemplo, restaurar backup) também
+      // aguarda a leitura seguinte, não apenas a resposta já em trânsito.
+      return leituraEmAndamento.then(() => leituraEmAndamento ?? Promise.resolve());
+    }
+    return leituraEmAndamento;
+  }
+  if (!forcar && Date.now() - ultimaLeitura < 1500) return Promise.resolve();
+  ultimaLeitura = Date.now();
+  leituraEmAndamento = executarLeituraDaPonte().finally(() => {
+    leituraEmAndamento = null;
+    if (leituraPendente) {
+      leituraPendente = false;
+      void recarregarDaPonte(true);
+    }
+  });
+  return leituraEmAndamento;
+}
+
+function lerResumosRecebidos(resposta: Record<string, unknown>): Record<string, string> | null {
+  if (!objeto(resposta.resumos)) return null;
+  const entradas = Object.entries(resposta.resumos);
+  if (entradas.some(([chave, valor]) => !/^niko:[a-z0-9_-]{1,60}$/.test(chave) || typeof valor !== "string" || !/^[a-f0-9]{32}$/.test(valor))) throw new Error("dados_invalidos");
+  return Object.fromEntries(entradas) as Record<string, string>;
+}
+
+async function executarLeituraDaPonte() {
   if (modo !== "banco" || !mesmaSessaoDoArmazenamento()) return;
   const token = tokenDaSincronia();
   try {
+    if (envioEmAndamento) await envioEmAndamento;
+    if (!mesmaSessaoDoArmazenamento()) return;
+    const geracao = geracaoRemota;
     const endpoint = endpointDosDados();
     const desde = token && versaoRemota ? `?desde=${encodeURIComponent(versaoRemota)}` : "";
-    const r = await fetch(`${endpoint}${desde}`, { headers: cabecalhosDosDados(), signal: AbortSignal.timeout(8000) });
+    const incremental = token && resumosRemotos !== null;
+    const r = await fetch(`${endpoint}${incremental ? "?acao=sincronizar" : desde}`, {
+      headers: cabecalhosDosDados(), signal: AbortSignal.timeout(8000),
+      ...(incremental ? { method: "POST", body: JSON.stringify({ resumos: resumosRemotos }) } : {}),
+    });
     if (!mesmaSessaoDoArmazenamento()) return;
     if (!r.ok) {
       definirSituacaoSincronia(token ? "offline" : "local", pendentes.size);
@@ -360,13 +403,32 @@ async function recarregarDaPonte() {
     const resposta: unknown = await r.json();
     if (!mesmaSessaoDoArmazenamento()) return;
     if (!objeto(resposta)) return;
-    if (typeof resposta.versao === "string") versaoRemota = resposta.versao;
+    if (geracao !== geracaoRemota) { leituraPendente = true; return; }
+    if (resposta.incremental === true) {
+      const resumos = lerResumosRecebidos(resposta);
+      if (!resumos) throw new Error("dados_invalidos");
+      const alterados = validarDadosRecebidos(resposta);
+      const dados: Record<string, string> = {};
+      for (const chave of Object.keys(resumos)) {
+        const valor = Object.hasOwn(alterados, chave) ? alterados[chave] : snapshotRemoto.get(chave);
+        if (typeof valor !== "string") throw new Error("dados_invalidos");
+        dados[chave] = valor;
+      }
+      aplicarDadosRecebidos(dados, "remoto");
+      resumosRemotos = resumos;
+      if (typeof resposta.versao === "string") versaoRemota = resposta.versao;
+      definirSituacaoSincronia(pendentes.size ? "pendente" : "conectado", pendentes.size, Date.now());
+      return;
+    }
     if (resposta.alterado === false) {
+      if (typeof resposta.versao === "string") versaoRemota = resposta.versao;
       definirSituacaoSincronia(token ? (pendentes.size ? "pendente" : "conectado") : "local", pendentes.size, token ? Date.now() : situacaoSincronia.ultimaSincronia);
       return;
     }
     const dados = validarDadosRecebidos(resposta);
     aplicarDadosRecebidos(dados, token ? "remoto" : ORIGEM_DA_PONTE);
+    if (token) resumosRemotos = lerResumosRecebidos(resposta);
+    if (typeof resposta.versao === "string") versaoRemota = resposta.versao;
     definirSituacaoSincronia(token ? (pendentes.size ? "pendente" : "conectado") : "local", pendentes.size, Date.now());
   } catch {
     if (!mesmaSessaoDoArmazenamento()) return;
@@ -418,7 +480,7 @@ function conectarTempoReal() {
     websocketSincronia = socket;
     socket.addEventListener("open", () => {
       atrasoReconexaoWebsocket = 15_000;
-      socket.send(JSON.stringify({ tipo: "autenticar", token }));
+      socket.send(JSON.stringify({ tipo: "autenticar", token, incremental: resumosRemotos !== null }));
     });
     socket.addEventListener("message", (evento) => {
       if (websocketSincronia !== socket || tokenDaSincronia() !== token) return;
@@ -441,10 +503,16 @@ function conectarTempoReal() {
         }));
         return;
       }
+      if (mensagem.tipo === "dados-alterados") {
+        void recarregarDaPonte(true);
+        return;
+      }
       if (mensagem.tipo !== "dados" || !objeto(mensagem.dados)) return;
-      if (typeof mensagem.versao === "string") versaoRemota = mensagem.versao;
       try {
         aplicarDadosRecebidos(validarDadosRecebidos(mensagem), "remoto");
+        if (typeof mensagem.versao === "string") versaoRemota = mensagem.versao;
+        geracaoRemota++;
+        if (resumosRemotos) resumosRemotos = {};
         if (pendentes.size === 0) definirSituacaoSincronia("conectado", 0, Date.now());
       } catch {
         return;
@@ -482,6 +550,7 @@ function enviarPendentes(manterViva = false): Promise<void> {
   if (envioEmAndamento) return envioEmAndamento;
   envioEmAndamento = (async () => {
     while (pendentes.size > 0 && mesmaSessaoDoArmazenamento()) {
+      geracaoRemota++;
       const itens = Object.fromEntries(pendentes);
       definirSituacaoSincronia(tokenDaSincronia() ? "sincronizando" : "local", Object.keys(itens).length);
       pendentes.clear();
@@ -512,6 +581,11 @@ function enviarPendentes(manterViva = false): Promise<void> {
         }
         tentativasSincronia = 0;
         for (const [chave, valor] of Object.entries(itens)) {
+          if (resumosRemotos) {
+            const resumo = objeto(resposta) && objeto(resposta.resumos) ? resposta.resumos[chave] : null;
+            if (valor !== null && typeof resumo === "string" && /^[a-f0-9]{32}$/.test(resumo)) resumosRemotos[chave] = resumo;
+            else delete resumosRemotos[chave];
+          }
           if (valor === null) snapshotRemoto.delete(chave);
           else snapshotRemoto.set(chave, valor);
         }
@@ -526,6 +600,7 @@ function enviarPendentes(manterViva = false): Promise<void> {
         agendar(atraso);
         throw erro;
       } finally {
+        geracaoRemota++;
         window.clearTimeout(limite);
         emEnvio.clear();
         persistirFilaSincronia();
@@ -660,6 +735,8 @@ export async function restaurarBackupSincronia(id: number): Promise<void> {
   }
   const resposta: unknown = await jsonDaResposta(r);
   if (!objeto(resposta) || typeof resposta.versao !== "string") throw new Error("resposta_invalida");
+  geracaoRemota++;
+  if (resumosRemotos) resumosRemotos = {};
   pendentes.clear();
   emEnvio.clear();
   versaoBaseLocal = null;
@@ -669,7 +746,7 @@ export async function restaurarBackupSincronia(id: number): Promise<void> {
   filaPersistidaNestaJanela.clear();
   const fila = chaveDaFilaSincronia();
   if (fila) localSeguro(() => localStorage.removeItem(fila), undefined);
-  await recarregarDaPonte();
+  await recarregarDaPonte(true);
 }
 
 function chavesLocais(legadas = false): string[] {
@@ -720,6 +797,7 @@ export async function iniciarArmazenamento(): Promise<ModoArmazenamento> {
     if (!mesmaSessaoDoArmazenamento()) return modo;
     if (remoto && objeto(resposta) && typeof resposta.versao === "string") versaoRemota = resposta.versao;
     const dados = validarDadosRecebidos(resposta);
+    resumosRemotos = remoto && objeto(resposta) ? lerResumosRecebidos(resposta) : null;
     for (const [k, v] of Object.entries(dados)) cache.set(k, v);
     if (remoto) atualizarSnapshotRemoto(dados);
     definirSituacaoSincronia(remoto ? "conectado" : "local", 0, remoto ? Date.now() : null);
@@ -847,6 +925,8 @@ export async function zerarTudo(apagarChaves: boolean): Promise<void> {
       versaoBaseLocal = null;
       cache.clear();
       snapshotRemoto.clear();
+      geracaoRemota++;
+      if (resumosRemotos) resumosRemotos = {};
       persistirFilaSincronia();
       definirSituacaoSincronia(remoto ? "conectado" : "local", 0, remoto ? Date.now() : null);
     }

@@ -9,14 +9,14 @@ export const PERIODOS_DO_SALDO = { "7d": { dias: 7, passo: 1 }, "30d": { dias: 3
 export type PeriodoDoSaldo = keyof typeof PERIODOS_DO_SALDO;
 
 export function serieDoSaldo(dados: DadosDoSaldo, hoje: Date, dias: number, passo: number): PontoDoGrafico[] {
-  const ativas = dados.contas.filter((c) => !c.arquivada);
+  const ativas = dados.contas.filter((c) => !c.arquivada && c.tipo !== "cartao");
   const pontos: PontoDoGrafico[] = [];
-  const saldoAte = (ate?: string) => ativas.reduce((soma, c) => soma + saldoDaContaEmReais(dados, c.id, ate), 0);
+  const saldoAte = (ate: string) => ativas.reduce((soma, c) => soma + saldoDaContaEmReais(dados, c.id, ate), 0);
   for (let atras = dias - 1; atras > 0; atras -= passo) {
     const dia = addDays(hoje, -atras);
     pontos.push({ data: dia.getTime(), valor: saldoAte(format(dia, "yyyy-MM-dd")) });
   }
-  pontos.push({ data: hoje.getTime(), valor: saldoAte() });
+  pontos.push({ data: hoje.getTime(), valor: saldoAte(format(hoje, "yyyy-MM-dd")) });
   return pontos;
 }
 

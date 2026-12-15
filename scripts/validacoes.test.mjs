@@ -876,8 +876,9 @@ test("componentes do easyui: escala, curva sem ultrapassar, busca, cartão do to
   assert.equal(series["30d"].length, 30);
   assert.equal(series["12m"].length, 53);
   assert.equal(series["7d"][0].valor, 100000);
-  assert.equal(series["7d"].at(-1).valor, 130000);
+  assert.equal(series["7d"].at(-1).valor, 80000);
   assert.equal(series["7d"][5].valor, 80000);
+  assert.equal(s.serieDoSaldo(dados, new Date(2026, 9, 30, 12), 7, 1).at(-1).valor, 130000);
 });
 
 test("cor da capa: pega o tom predominante e ignora preto, branco e transparente", async () => {
